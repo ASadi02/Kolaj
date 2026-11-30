@@ -1,1 +1,3063 @@
+name: Kolaj Stüdyo APK
 
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK
+        shell: bash
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Generate, compile and sign APK
+        shell: bash
+        env:
+          KOLAJ_KEYSTORE_B64: ${{ secrets.KOLAJ_KEYSTORE_B64 }}
+          KOLAJ_KEYSTORE_PASSWORD: ${{ secrets.KOLAJ_KEYSTORE_PASSWORD }}
+          KOLAJ_KEY_ALIAS: ${{ secrets.KOLAJ_KEY_ALIAS }}
+          KOLAJ_KEY_PASSWORD: ${{ secrets.KOLAJ_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          out="$PWD/dist"
+          mkdir -p "$stage/src" "$stage/res/values" "$stage/res/drawable" "$stage/classes" "$stage/dex" "$out"
+          version="${GITHUB_RUN_NUMBER:-1}"
+          test "$version" -gt 0
+
+          cat > "$stage/AndroidManifest.xml" <<MANIFEST
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="app.kolaj.studio" android:versionCode="$version" android:versionName="2.0.$version">
+              <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+              <application android:label="Kolaj Stüdyo" android:icon="@drawable/ic_kolaj"
+                  android:theme="@style/KolajTheme" android:allowBackup="false" android:supportsRtl="true">
+                  <provider android:name=".CaptureProvider" android:authorities="app.kolaj.studio.capture"
+                      android:exported="false" android:grantUriPermissions="true" />
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:launchMode="singleTop" android:enableOnBackInvokedCallback="false" android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <action android:name="android.intent.action.SEND_MULTIPLE" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="image/*" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          MANIFEST
+
+          cat > "$stage/res/values/styles.xml" <<'RESOURCES'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="KolajTheme" parent="android:style/Theme.Material.NoActionBar">
+                  <item name="android:fontFamily">sans</item>
+                  <item name="android:colorAccent">#A9EDDA</item>
+                  <item name="android:windowBackground">#101919</item>
+                  <item name="android:statusBarColor">#101919</item>
+                  <item name="android:navigationBarColor">#101919</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowLightNavigationBar">false</item>
+              </style>
+          </resources>
+          RESOURCES
+
+          cat > "$stage/res/drawable/ic_kolaj.xml" <<'ICON'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#193533" android:pathData="M54,3a51,51 0,1 0,0 102a51,51 0,1 0,0 -102" />
+              <path android:fillColor="#A9EDDA" android:pathData="M25,29h33v51h-33zM64,29h19v23h-19z" />
+              <path android:fillColor="#ECD399" android:pathData="M64,58h19v22h-19z" />
+          </vector>
+          ICON
+
+          cat > "$stage/src/MainActivity.java" <<'JAVA'
+          package app.kolaj.studio;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.*;
+          import android.content.res.ColorStateList;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.ExifInterface;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.util.AtomicFile;
+          import android.view.*;
+          import android.widget.*;
+          import org.json.*;
+          import java.io.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+          import java.util.concurrent.atomic.AtomicBoolean;
+          import java.util.zip.*;
+
+          public final class MainActivity extends Activity {
+              private static final int INK = 0xffeef7f5, MUTED = 0xffa9c4c0, BASE = 0xff101919,
+                      PANEL = 0xff172424, SURFACE = 0xff233637, ACCENT = 0xffa9edda, VIOLET = 0xff0b3932;
+              private static final int MAX_PHOTOS = 12, PICK = 20, REPLACE = 21;
+              private static final int MAX_SIDE = 16000, PNG_PIXELS = 64_000_000, JPEG_PIXELS = 16_000_000;
+              private static final String[] RATIOS = {"1:1","4:5","3:4","2:3","9:16","9:19.3","4:3","3:2","16:9","2:1","3:1","10 × 15 cm","13 × 18 cm","15 × 20 cm","A5","A4"};
+              private static final int[][] SIZES = {{1,1},{4,5},{3,4},{2,3},{9,16},{1440,3088},{4,3},{3,2},{16,9},{2,1},{3,1},
+                      {1181,1772},{1535,2126},{1772,2362},{1748,2480},{2480,3508}};
+              private static final String[] LAYOUTS = LayoutLibrary.NAMES;
+              private final ExecutorService worker = Executors.newSingleThreadExecutor();
+              private final ExecutorService colorWorker = Executors.newSingleThreadExecutor();
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final android.util.LruCache<String,Bitmap> colorCache=new android.util.LruCache<String,Bitmap>(23_000_000) {
+                  @Override protected int sizeOf(String key,Bitmap bitmap) { return bitmap.getAllocationByteCount(); }
+              };
+              private MediaLibrary gallery;
+              private LinearLayout editor;
+              private int colorGroup, colorTool, designTool, draftSelection=-1;
+              private Project panelBefore;
+              private boolean colorBusy, colorsDirty, brushMode;
+              private int activeLayer=-1, brushColor=0xffa9edda;
+              private float brushSize=.012f;
+              private final Runnable updateColors=this::refreshColorPreviews;
+              private final ArrayDeque<Project> undo = new ArrayDeque<>(), redo = new ArrayDeque<>();
+              private Project project = new Project();
+              private int selected = -1, replacement = -1, mode = 0;
+              private Studio view;
+              private TextView subtitle, tip, undoButton, redoButton, exportButton;
+              private LinearLayout tools, photos, tabs;
+              private boolean importing, exporting;
+              private File originals;
+
+              @Override public void onCreate(Bundle saved) {
+                  super.onCreate(saved);
+                  originals = new File(getFilesDir(), "originals");
+                  originals.mkdirs();
+                  if(restore()) pruneOrphanSources();
+                  if (saved != null) replacement = saved.getInt("replacement", -1);
+                  buildUi();
+                  bars(false);
+                  if (android.os.Build.VERSION.SDK_INT >= 35) {
+                      findViewById(android.R.id.content).setOnApplyWindowInsetsListener((v, insets) -> {
+                          android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                          int ime=insets.getInsets(WindowInsets.Type.ime()).bottom;
+                          v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom,ime));
+                          return insets;
+                      });
+                  }
+                  if (!project.cells.isEmpty()) warmPreviews();
+                  if (saved == null) receive(getIntent());
+                  else if(saved.containsKey("library")) openGallery(saved.getBundle("library"));
+              }
+
+              @Override protected void onSaveInstanceState(Bundle state) {
+                  state.putInt("replacement", replacement);
+                  if(gallery!=null) state.putBundle("library",gallery.state());
+                  super.onSaveInstanceState(state);
+              }
+
+              @Override protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  if(gallery!=null) gallery.close();
+                  finishPanel(true);
+                  receive(intent);
+              }
+
+              @Override protected void onDestroy() {
+                  worker.shutdown();
+                  colorWorker.shutdownNow();
+                  ui.removeCallbacks(updateColors);
+                  if(gallery!=null) { gallery.dispose(); gallery=null; }
+                  super.onDestroy();
+              }
+
+              private int dp(float number) { return Math.round(number * getResources().getDisplayMetrics().density); }
+              private static float clamp(float v,float lo,float hi) { return Math.max(lo, Math.min(v,hi)); }
+
+              private static final class Source {
+                  final File file;
+                  final int width, height, exif;
+                  private static final android.util.LruCache<File,Bitmap> PREVIEWS = new android.util.LruCache<File,Bitmap>(52_000_000) {
+                      @Override protected int sizeOf(File name,Bitmap bitmap) { return bitmap.getAllocationByteCount(); }
+                  };
+                  Bitmap preview() { return PREVIEWS.get(file); }
+
+                  Source(File file) throws IOException {
+                      this.file = file;
+                      BitmapFactory.Options bounds = new BitmapFactory.Options();
+                      bounds.inJustDecodeBounds = true;
+                      BitmapFactory.decodeFile(file.getPath(), bounds);
+                      width = bounds.outWidth;
+                      height = bounds.outHeight;
+                      if(width<=0 || height<=0) throw new IOException("Fotoğraf açılamadı.");
+                      String mime=bounds.outMimeType;
+                      if(!Arrays.asList("image/jpeg","image/png","image/webp","image/heif","image/heic","image/avif").contains(mime))
+                          throw new IOException("JPEG, HEIC, PNG, WebP veya AVIF kullan.");
+                      int direction = 1;
+                      try {
+                          direction = new ExifInterface(file.getPath()).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1);
+                      } catch (IOException ignored) { }
+                      exif = direction;
+                  }
+
+                  void loadPreview() throws IOException {
+                      if (preview() != null) return;
+                      BitmapFactory.Options options = options(1);
+                      while ((long) Math.max(width,height) > 1000L * options.inSampleSize) options.inSampleSize *= 2;
+                      Bitmap bitmap=BitmapFactory.decodeFile(file.getPath(),options);
+                      if(bitmap==null) throw new IOException("Fotoğraf önizlemesi açılamadı.");
+                      PREVIEWS.put(file,bitmap);
+                  }
+
+                  Matrix upright() {
+                      Matrix result = new Matrix();
+                      switch (exif) {
+                          case 2: result.setScale(-1,1); break;
+                          case 3: result.setRotate(180); break;
+                          case 4: result.setScale(1,-1); break;
+                          case 5: result.setRotate(90); result.postScale(-1,1); break;
+                          case 6: result.setRotate(90); break;
+                          case 7: result.setRotate(90); result.postScale(1,-1); break;
+                          case 8: result.setRotate(-90); break;
+                          default: break;
+                      }
+                      RectF extent = new RectF(0,0,width,height);
+                      result.mapRect(extent);
+                      result.postTranslate(-extent.left,-extent.top);
+                      return result;
+                  }
+                  boolean sideways() { return exif >= 5 && exif <= 8; }
+              }
+
+              private static final class Photo {
+                  Source source;
+                  float x, y, zoom = 1, rotation;
+                  boolean fit, flipX, flipY;
+                  int[] tone=new int[ToneKernel.LABELS.length];
+                  int look, intensity=100;
+                  transient Bitmap liveColor;
+                  transient String liveKey;
+                  Photo(Source source) { this.source = source; }
+                  int[] effective() { return ToneKernel.effective(tone,look,intensity); }
+                  void resetTone() { Arrays.fill(tone,0); look=0; intensity=100; liveColor=null; liveKey=null; }
+                  Photo copy() {
+                      Photo p = new Photo(source);
+                      p.x=x; p.y=y; p.zoom=zoom; p.rotation=rotation;
+                      p.tone=tone.clone(); p.look=look; p.intensity=intensity;
+                      p.fit=fit; p.flipX=flipX; p.flipY=flipY;
+                      return p;
+                  }
+                  void resetCrop() { x=0; y=0; zoom=1; rotation=0; flipX=false; flipY=false; fit=false; }
+                  JSONObject json() throws JSONException {
+                      JSONObject o = new JSONObject();
+                      o.put("file",source.file.getName()).put("x",x).put("y",y).put("zoom",zoom).put("rotation",rotation);
+                      JSONArray values=new JSONArray();
+                      for(int value:tone) values.put(value);
+                      return o.put("fit",fit).put("flipX",flipX).put("flipY",flipY)
+                              .put("tone",values).put("look",look).put("intensity",intensity);
+                  }
+                  static Photo from(JSONObject o, File directory) throws JSONException, IOException {
+                      String file = o.getString("file");
+                      if (!file.matches("[a-f0-9-]+[.]img")) throw new IOException("Geçersiz fotoğraf yolu.");
+                      Photo p = new Photo(new Source(new File(directory,file)));
+                      p.x=(float)o.optDouble("x",0); p.y=(float)o.optDouble("y",0);
+                      p.zoom=(float)o.optDouble("zoom",1); p.rotation=(float)o.optDouble("rotation",0);
+                      p.fit=o.optBoolean("fit"); p.flipX=o.optBoolean("flipX"); p.flipY=o.optBoolean("flipY");
+                      JSONArray values=o.optJSONArray("tone");
+                      if(values!=null) for(int i=0;i<p.tone.length;i++)
+                          p.tone[i]=ToneKernel.clamp(values.optInt(i),ToneKernel.signed(i)?-100:0,100);
+                      else {
+                          p.tone[ToneKernel.BRIGHTNESS]=o.optInt("light",0);
+                          p.tone[ToneKernel.CONTRAST]=o.optInt("contrast",0);
+                          p.tone[ToneKernel.SATURATION]=o.optInt("saturation",0);
+                          p.tone[ToneKernel.WARMTH]=o.optInt("warmth",0);
+                          p.tone[ToneKernel.SHADOWS]=o.optInt("shadows",0);
+                          p.tone[ToneKernel.HIGHLIGHTS]=o.optInt("highlights",0);
+                      }
+                      p.look=ToneKernel.clamp(o.optInt("look",0),0,ToneKernel.LOOKS.length-1);
+                      p.intensity=ToneKernel.clamp(o.optInt("intensity",100),0,100);
+                      return p;
+                  }
+              }
+
+              private static final class Cell {
+                  Photo photo;
+                  RectF box;
+                  Cell(Photo photo, RectF box) { this.photo=photo; this.box=box; }
+                  Cell copy() { return new Cell(photo.copy(),new RectF(box)); }
+              }
+
+              private static final class Project {
+                  final ArrayList<Cell> cells = new ArrayList<>();
+                  final ArrayList<CanvasLayer> layers = new ArrayList<>();
+                  int rw=1, rh=1, layout=0, background=0xfff3f0fa, backgroundEnd=0xfff3f0fa;
+                  float gap=.015f, margin=.028f, radius=.018f, border;
+                  Project copy() {
+                      Project p = new Project();
+                      p.rw=rw; p.rh=rh; p.layout=layout; p.background=background; p.backgroundEnd=backgroundEnd;
+                      p.gap=gap; p.margin=margin; p.radius=radius; p.border=border;
+                      for (Cell cell : cells) p.cells.add(cell.copy());
+                      for(CanvasLayer layer:layers) p.layers.add(layer.copy());
+                      return p;
+                  }
+                  void arrange(int style) {
+                      layout=style;
+                      if(style==4) return;
+                      RectF[] boxes=LayoutLibrary.boxes(cells.size(),style);
+                      for(int i=0;i<boxes.length;i++) cells.get(i).box.set(boxes[i]);
+                  }
+
+              }
+
+              private boolean restore() {
+                  AtomicFile draft = new AtomicFile(new File(getFilesDir(),"draft.json"));
+                  if (!draft.getBaseFile().exists() && !new File(getFilesDir(),"draft.json.bak").exists()) return true;
+                  try {
+                      JSONObject o = new JSONObject(new String(draft.readFully(),java.nio.charset.StandardCharsets.UTF_8));
+                      project.rw=o.getInt("rw"); project.rh=o.getInt("rh"); project.layout=ToneKernel.clamp(o.getInt("layout"),0,LAYOUTS.length-1);
+                      project.background=o.getInt("background"); project.backgroundEnd=o.optInt("backgroundEnd",project.background);
+                      project.gap=(float)o.getDouble("gap"); project.margin=(float)o.getDouble("margin");
+                      project.radius=(float)o.getDouble("radius"); project.border=(float)o.optDouble("border",0);
+                      JSONArray cells=o.getJSONArray("cells");
+                      for(int i=0;i<cells.length();i++) {
+                          try {
+                              JSONObject c=cells.getJSONObject(i);
+                              JSONArray b=c.getJSONArray("box");
+                              project.cells.add(new Cell(Photo.from(c.getJSONObject("photo"),originals),
+                                      new RectF((float)b.getDouble(0),(float)b.getDouble(1),(float)b.getDouble(2),(float)b.getDouble(3))));
+                          } catch (IOException missingSource) {
+                              // A missing file should not prevent the other photos from opening.
+                          }
+                      }
+                      JSONArray layers=o.optJSONArray("layers");
+                      if(layers!=null) for(int i=0;i<layers.length();i++) {
+                          try { project.layers.add(CanvasLayer.from(layers.getJSONObject(i))); }
+                          catch(JSONException unreadableLayer) { android.util.Log.w("Kolaj","Katman yüklenemedi",unreadableLayer); }
+                      }
+                      selected=project.cells.isEmpty() ? -1 : Math.max(0,Math.min(project.cells.size()-1,o.optInt("selected",0)));
+                  } catch (Exception unreadable) {
+                      project=new Project();
+                      return false;
+                  }
+                  return true;
+              }
+
+              private void saveDraft() {
+                  AtomicFile draft = new AtomicFile(new File(getFilesDir(),"draft.json"));
+                  FileOutputStream stream=null;
+                  Project snapshot = project;
+                  try {
+                      JSONArray cells = new JSONArray();
+                      for (Cell c : snapshot.cells) {
+                          JSONArray box = new JSONArray().put(c.box.left).put(c.box.top).put(c.box.right).put(c.box.bottom);
+                          cells.put(new JSONObject().put("box",box).put("photo",c.photo.json()));
+                      }
+                      JSONArray layers=new JSONArray();
+                      for(CanvasLayer layer:snapshot.layers) layers.put(layer.json());
+                      JSONObject o = new JSONObject().put("rw",snapshot.rw).put("rh",snapshot.rh).put("layout",snapshot.layout)
+                              .put("background",snapshot.background).put("backgroundEnd",snapshot.backgroundEnd)
+                              .put("gap",snapshot.gap).put("margin",snapshot.margin).put("radius",snapshot.radius)
+                              .put("border",snapshot.border).put("cells",cells).put("layers",layers).put("selected",selected);
+                      stream=draft.startWrite();
+                      stream.write(o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                      draft.finishWrite(stream);
+                  } catch (Exception error) {
+                      if (stream != null) draft.failWrite(stream);
+                      toast("Taslak kaydedilemedi.");
+                  }
+              }
+
+              private void pruneOrphanSources() {
+                  HashSet<File> retained=new HashSet<>();
+                  for(Cell cell:project.cells) retained.add(cell.photo.source.file);
+                  File[] files=originals.listFiles();
+                  if(files==null) return;
+                  long recent=System.currentTimeMillis()-86_400_000L;
+                  for(File file:files) {
+                      if(file.getName().matches("[a-f0-9-]+[.]img") && file.lastModified()<recent && !retained.contains(file)) file.delete();
+                  }
+              }
+
+              private void warmPreviews() {
+                  ArrayList<Source> sources = new ArrayList<>();
+                  for (Cell cell : project.cells) sources.add(cell.photo.source);
+                  worker.execute(() -> {
+                      for (Source source : sources) {
+                          try { source.loadPreview(); } catch(IOException | RuntimeException ignored) { }
+                          runOnUiThread(() -> { if (!isDestroyed()) { view.invalidate(); rebuildPhotos(); scheduleColors(); } });
+                      }
+                  });
+              }
+
+              private void checkpoint(Project previous) {
+                  undo.push(previous);
+                  if (undo.size() > 24) undo.removeLast();
+                  redo.clear();
+              }
+              private void edit(Runnable command) {
+                  if(importing || exporting) return;
+                  if(panelBefore!=null) {
+                      command.run();
+                      refresh();
+                      return;
+                  }
+                  checkpoint(project.copy());
+                  command.run(); committed();
+              }
+              private void committed() { saveDraft(); refresh(); }
+              private void selectTool(int next) {
+                  if(mode==next && panelBefore!=null) { finishPanel(true); return; }
+                  if(panelBefore!=null) finishPanel(true);
+                  mode=next;
+                  designTool=0;
+                  if(next!=0) { panelBefore=project.copy(); draftSelection=selected; }
+                  view.waitingSwap=false;
+                  view.compare=false;
+                  refresh();
+              }
+              private void finishPanel(boolean apply) {
+                  if(panelBefore==null) return;
+                  Project original=panelBefore;
+                  panelBefore=null;
+                  mode=0;
+                  view.compare=false;
+                  view.waitingSwap=false;
+                  activeLayer=-1;
+                  brushMode=false;
+                  if(apply) {
+                      if(!sameProject(original,project)) checkpoint(original);
+                      saveDraft();
+                  } else {
+                      project=original; selected=draftSelection;
+                      warmPreviews();
+                  }
+                  refresh();
+              }
+              private boolean sameProject(Project left,Project right) {
+                  if(left.layers.size()!=right.layers.size() || left.cells.size()!=right.cells.size() || left.rw!=right.rw || left.rh!=right.rh
+                          || left.layout!=right.layout || left.background!=right.background || left.backgroundEnd!=right.backgroundEnd
+                          || left.gap!=right.gap || left.margin!=right.margin || left.radius!=right.radius || left.border!=right.border) return false;
+                  for(int i=0;i<left.cells.size();i++) {
+                      Cell a=left.cells.get(i), b=right.cells.get(i);
+                      Photo p=a.photo,q=b.photo;
+                      if(!a.box.equals(b.box)||p.source!=q.source||p.zoom!=q.zoom||p.rotation!=q.rotation||p.x!=q.x||p.y!=q.y
+                              ||p.fit!=q.fit||p.flipX!=q.flipX||p.flipY!=q.flipY||p.look!=q.look||p.intensity!=q.intensity
+                              ||!Arrays.equals(p.tone,q.tone)) return false;
+                  }
+                  try {
+                      for(int i=0;i<left.layers.size();i++)
+                          if(!left.layers.get(i).json().toString().equals(right.layers.get(i).json().toString())) return false;
+                  } catch(JSONException invalid) { return false; }
+                  return true;
+              }
+              private void history(boolean backwards) {
+                  if (importing || exporting || panelBefore!=null) return;
+                  ArrayDeque<Project> from = backwards ? undo : redo, to = backwards ? redo : undo;
+                  if (from.isEmpty()) return;
+                  to.push(project);
+                  project=from.pop();
+                  selected=Math.min(Math.max(0,selected),project.cells.size()-1);
+                  committed();
+                  warmPreviews();
+              }
+              private Photo photo() { return selected >= 0 && selected < project.cells.size() ? project.cells.get(selected).photo : null; }
+
+              private void pick(boolean replace) {
+                  if (importing || (replace && photo()==null)) return;
+                  if (!replace && project.cells.size()==MAX_PHOTOS) { toast("Bir kolajda en fazla 12 fotoğraf."); return; }
+                  replacement = replace ? selected : -1;
+                  int remaining = replace ? 1 : MAX_PHOTOS-project.cells.size();
+                  Intent intent = new Intent(Build.VERSION.SDK_INT >= 33 ? MediaStore.ACTION_PICK_IMAGES : Intent.ACTION_OPEN_DOCUMENT);
+                  intent.setType("image/*");
+                  if (remaining > 1) {
+                      intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+                      if (Build.VERSION.SDK_INT >= 33) intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX,remaining);
+                  }
+                  if (Build.VERSION.SDK_INT < 33) intent.addCategory(Intent.CATEGORY_OPENABLE);
+                  try { startActivityForResult(intent,replace ? REPLACE : PICK); }
+                  catch (ActivityNotFoundException missing) {
+                      Intent fallback = new Intent(Intent.ACTION_GET_CONTENT).setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,remaining>1);
+                      try { startActivityForResult(fallback,replace ? REPLACE : PICK); }
+                      catch (ActivityNotFoundException unavailable) { toast("Fotoğraf seçici bulunamadı."); }
+                  }
+              }
+
+              @Override protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request,result,data);
+                  if(gallery!=null && gallery.result(request,result,data)) return;
+                  if ((request==PICK || request==REPLACE) && result==RESULT_OK && data!=null) {
+                      LinkedHashSet<Uri> incoming = new LinkedHashSet<>();
+                      addUris(data,incoming);
+                      importPhotos(incoming,request==REPLACE ? replacement : -1);
+                  }
+              }
+
+              private void addUris(Intent intent, Set<Uri> sources) {
+                  if(intent.getData()!=null) sources.add(intent.getData());
+                  ClipData clips=intent.getClipData();
+                  if(clips!=null) for(int i=0;i<clips.getItemCount();i++) {
+                      Uri uri=clips.getItemAt(i).getUri();
+                      if(uri!=null) sources.add(uri);
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private void receive(Intent intent) {
+                  if(intent==null) return;
+                  LinkedHashSet<Uri> incoming=new LinkedHashSet<>();
+                  if(Intent.ACTION_SEND.equals(intent.getAction())) {
+                      Uri one=intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                      if(one!=null) incoming.add(one);
+                  } else if(Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+                      ArrayList<Uri> many=intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                      if(many!=null) incoming.addAll(many);
+                  } else return;
+                  addUris(intent,incoming);
+                  importPhotos(incoming,-1);
+              }
+
+              private void importPhotos(Set<Uri> incoming,int replaceAt) { importPhotos(incoming,replaceAt,-1); }
+
+              private void importPhotos(Set<Uri> incoming,int replaceAt,int preferred) {
+                  if(incoming.isEmpty()) return;
+                  finishPanel(true);
+                  if(importing || exporting) { toast("Önce açık işlemi tamamla."); return; }
+                  int remaining=replaceAt>=0 ? 1 : MAX_PHOTOS-project.cells.size();
+                  if(remaining<=0) { toast("Bir kolajda en fazla 12 fotoğraf."); return; }
+                  importing=true;
+                  refresh();
+                  worker.execute(() -> {
+                      ArrayList<Source> imported=new ArrayList<>();
+                      int attempted=0;
+                      for(Uri uri : incoming) {
+                          if(attempted>=remaining) break;
+                          if(!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) continue;
+                          attempted++;
+                          File target=new File(originals,UUID.randomUUID()+".img");
+                          try(InputStream in=getContentResolver().openInputStream(uri);
+                              OutputStream out=new BufferedOutputStream(new FileOutputStream(target))) {
+                              if(in==null) throw new IOException();
+                              byte[] buffer=new byte[65536];
+                              int count;
+                              long bytes=0;
+                              while((count=in.read(buffer))!=-1) {
+                                  bytes+=count;
+                                  if(bytes>512L*1024*1024) throw new IOException("Fotoğraf dosyası çok büyük.");
+                                  out.write(buffer,0,count);
+                              }
+                              out.flush();
+                              Source source=new Source(target);
+                              source.loadPreview();
+                              imported.add(source);
+                          } catch(IOException | RuntimeException error) { target.delete(); }
+                      }
+                      runOnUiThread(() -> {
+                          if(isDestroyed()) { for(Source source:imported) source.file.delete(); return; }
+                          importing=false;
+                          if(!imported.isEmpty()) {
+                              edit(() -> {
+                                  if(replaceAt>=0 && replaceAt<project.cells.size()) {
+                                      project.cells.get(replaceAt).photo=new Photo(imported.get(0));
+                                      selected=replaceAt;
+                                  } else {
+                                      int first=project.cells.size();
+                                      for(Source source:imported) {
+                                          float start=Math.min(.50f, .04f + project.cells.size()*.04f);
+                                          project.cells.add(new Cell(new Photo(source),new RectF(start,start,start+.48f,start+.48f)));
+                                      }
+                                      selected=first;
+                                      project.arrange(preferred>=0?preferred:project.layout);
+                                  }
+                              });
+                          } else refresh();
+                          if(imported.size()<incoming.size()) toast(imported.isEmpty() ? "Fotoğraf açılamadı." : "Bazı fotoğraflar eklenemedi veya sınır aşıldı.");
+                      });
+                  });
+              }
+
+              private void openGallery(Bundle restore) {
+                  if(importing || exporting || gallery!=null) return;
+                  finishPanel(true);
+                  int remaining=MAX_PHOTOS-project.cells.size();
+                  if(remaining<1) { toast("Bir kolajda en fazla "+MAX_PHOTOS+" fotoğraf."); return; }
+                  gallery=new MediaLibrary(this,new MediaLibrary.Host() {
+                      @Override public void open(View view) {
+                          setContentView(view); findViewById(android.R.id.content).requestApplyInsets();
+                          bars(true);
+                      }
+                      @Override public void close() {
+                          gallery=null;
+                          if(editor.getParent() instanceof android.view.ViewGroup)
+                              ((android.view.ViewGroup)editor.getParent()).removeView(editor);
+                          setContentView(editor); findViewById(android.R.id.content).requestApplyInsets();
+                          bars(false);
+                          MainActivity.this.refresh();
+                      }
+                      @Override public void apply(LinkedHashSet<Uri> photos,int layout) {
+                          importPhotos(photos,-1,layout>=0?LayoutLibrary.GALLERY[layout]:-1);
+                      }
+                      @Override public RectF[] template(int count,int layout) {
+                          return LayoutLibrary.boxes(count,LayoutLibrary.GALLERY[layout]);
+                      }
+                      @Override public String templateName(int layout) { return LAYOUTS[LayoutLibrary.GALLERY[layout]]; }
+                      @Override public int templates() { return LayoutLibrary.GALLERY.length; }
+                  },remaining);
+                  gallery.show(restore);
+              }
+
+              @SuppressWarnings("deprecation")
+              private void bars(boolean light) {
+                  int color=light?0xfff8fafb:BASE;
+                  Window window=getWindow();
+                  window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(color));
+                  window.setStatusBarColor(color);
+                  window.setNavigationBarColor(color);
+                  int legacy=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                  if(Build.VERSION.SDK_INT>=30 && window.getInsetsController()!=null) {
+                      int flags=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                      window.getInsetsController().setSystemBarsAppearance(light?flags:0,flags);
+                  } else window.getDecorView().setSystemUiVisibility(light?legacy:0);
+              }
+
+              @Override public void onRequestPermissionsResult(int request,String[] names,int[] decisions) {
+                  super.onRequestPermissionsResult(request,names,decisions);
+                  if(request==MediaLibrary.PERMISSIONS&&gallery!=null) gallery.reload();
+              }
+
+              @SuppressWarnings("deprecation")
+              @Override public void onBackPressed() {
+                  if(gallery!=null) { gallery.close(); return; }
+                  if(panelBefore!=null) { finishPanel(false); return; }
+                  super.onBackPressed();
+              }
+
+              private void scheduleColors() {
+                  if(isDestroyed()) return;
+                  colorsDirty=true;
+                  ui.removeCallbacks(updateColors);
+                  ui.postDelayed(updateColors,34);
+              }
+
+              private void refreshColorPreviews() {
+                  if(colorBusy || !colorsDirty || isDestroyed()) return;
+                  colorsDirty=false;
+                  ArrayList<Photo> items=new ArrayList<>();
+                  if(photo()!=null) items.add(photo());
+                  for(Cell cell:project.cells) if(cell.photo!=photo()) items.add(cell.photo);
+                  for(Photo p:items) {
+                      Bitmap original=p.source.preview();
+                      int[] tone=p.effective();
+                      if(ToneKernel.neutral(tone)) {
+                          if(p.liveColor!=null) { p.liveColor=null; p.liveKey=null; view.invalidate(); }
+                          continue;
+                      }
+                      if(original==null) continue;
+                      String key=p.source.file.getName()+Arrays.toString(tone);
+                      if(key.equals(p.liveKey)) continue;
+                      Bitmap existing=colorCache.get(key);
+                      if(existing!=null) { p.liveColor=existing; p.liveKey=key; view.invalidate(); continue; }
+                      colorBusy=true;
+                      colorWorker.execute(() -> {
+                          Bitmap finished=null;
+                          try { finished=new ToneKernel(tone).apply(original,0,0,p.source.width,p.source.height,p.source.width,p.source.height); }
+                          catch(RuntimeException | OutOfMemoryError error) { android.util.Log.w("Kolaj", "Önizleme oluşturulamadı",error); }
+                          final Bitmap result=finished;
+                          ui.post(() -> {
+                              if(isDestroyed()) return;
+                              colorBusy=false;
+                              if(result!=null) { colorCache.put(key,result); p.liveColor=result; }
+                              p.liveKey=key;
+                              view.invalidate();
+                              colorsDirty=true;
+                              refreshColorPreviews();
+                          });
+                      });
+                      break;
+                  }
+              }
+              private TextView text(String value,float size,int color, boolean bold) {
+                  TextView t=new TextView(this);
+                  t.setText(value); t.setTextSize(size); t.setTextColor(color);
+                  if(bold) t.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));
+                  return t;
+              }
+              private GradientDrawable shape(int fill,float radius,int stroke) {
+                  GradientDrawable d=new GradientDrawable();
+                  d.setColor(fill); d.setCornerRadius(dp(radius));
+                  if(stroke!=0) d.setStroke(dp(1),stroke);
+                  return d;
+              }
+              private TextView button(String label,boolean accent,Runnable action) {
+                  TextView t=text(label,13,accent?VIOLET:INK,true);
+                  t.setGravity(Gravity.CENTER);
+                  t.setMinHeight(dp(42)); t.setMinimumWidth(dp(42));
+                  t.setPadding(dp(12),dp(5),dp(12),dp(5));
+                  t.setBackground(new android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x448c73b7),
+                          shape(accent?ACCENT:SURFACE,12,0),null));
+                  t.setOnClickListener(v -> action.run());
+                  return t;
+              }
+              private LinearLayout line() {
+                  LinearLayout l=new LinearLayout(this);
+                  l.setGravity(Gravity.CENTER_VERTICAL);
+                  return l;
+              }
+              private LinearLayout column() {
+                  LinearLayout l=new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+              private void spaced(LinearLayout row,View content) {
+                  LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);
+                  p.rightMargin=dp(7);
+                  row.addView(content,p);
+              }
+              private HorizontalScrollView horizontal(LinearLayout content) {
+                  HorizontalScrollView horizontal=new HorizontalScrollView(this);
+                  horizontal.setHorizontalScrollBarEnabled(false);
+                  horizontal.setClipToPadding(false);
+                  horizontal.addView(content,new HorizontalScrollView.LayoutParams(-2,-2));
+                  return horizontal;
+              }
+              private void buildUi() {
+                  LinearLayout root=column();
+                  editor=root;
+                  root.setBackgroundColor(BASE);
+                  setContentView(root);
+
+                  LinearLayout heading=line();
+                  heading.setPadding(dp(16),dp(8),dp(14),dp(8));
+                  LinearLayout titleBox=column();
+                  titleBox.addView(text("Kolaj Stüdyo",21,INK,true));
+                  subtitle=text("",11,MUTED,false);
+                  titleBox.addView(subtitle);
+                  heading.addView(titleBox,new LinearLayout.LayoutParams(0,-2,1));
+                  undoButton=button("↶",false,() -> history(true));
+                  undoButton.setContentDescription("Geri al");
+                  redoButton=button("↷",false,() -> history(false));
+                  redoButton.setContentDescription("İleri al");
+                  spaced(heading,undoButton); spaced(heading,redoButton);
+                  exportButton=button("Kaydet",true,this::exportDialog);
+                  heading.addView(exportButton);
+                  root.addView(heading);
+
+                  view=new Studio();
+                  root.addView(view,new LinearLayout.LayoutParams(-1,0,1));
+                  tip=text("",11,MUTED,false);
+                  tip.setGravity(Gravity.CENTER);
+                  tip.setMinHeight(dp(27));
+                  tip.setPadding(dp(8),dp(3),dp(8),dp(3));
+                  root.addView(tip);
+
+                  LinearLayout dock=column();
+                  dock.setBackground(shape(PANEL,20,0xff29433f));
+                  dock.setPadding(dp(12),dp(8),dp(12),dp(7));
+                  LinearLayout strip=line();
+                  spaced(strip,button("＋ Fotoğraf",true,() -> openGallery(null)));
+                  photos=line();
+                  strip.addView(horizontal(photos),new LinearLayout.LayoutParams(0,dp(50),1));
+                  dock.addView(strip);
+                  tabs=line();
+                  tools=column();
+                  ScrollView scroll=new ScrollView(this);
+                  scroll.setFillViewport(false);
+                  scroll.setVerticalScrollBarEnabled(false);
+                  scroll.addView(tools,new ScrollView.LayoutParams(-1,-2));
+                  dock.addView(scroll,new LinearLayout.LayoutParams(-1,dp(144)));
+                  dock.addView(tabs,new LinearLayout.LayoutParams(-1,dp(48)));
+                  root.addView(dock);
+                  refresh();
+              }
+
+              private void refresh() {
+                  int n=project.cells.size();
+                  int g=gcd(project.rw,project.rh);
+                  subtitle.setText(importing ? "Fotoğraflar açılıyor…" : n+" fotoğraf  ·  "+project.rw/g+":"+project.rh/g);
+                  syncButtons();
+                  rebuildPhotos();
+                  rebuildTools();
+                  view.invalidate();
+                  scheduleColors();
+              }
+              private void syncButtons() {
+                  setEnabled(undoButton,!undo.isEmpty() && !importing && panelBefore==null);
+                  setEnabled(redoButton,!redo.isEmpty() && !importing && panelBefore==null);
+                  setEnabled(exportButton,!project.cells.isEmpty() && !exporting && !importing);
+                  tip.setText(view.waitingSwap ? "Yer değiştirmek istediğin fotoğrafa dokun" :
+                          mode==1 ? "Hücreyi taşı · Köşeden boyutlandır · Basılı tutup yer değiştir" :
+                          mode==3 ? "Bir fotoğraf seç · Önce düğmesini basılı tutarak karşılaştır" :
+                          mode==4 ? (brushMode?"Çizmek için parmağını tuvalde gezdir":"Katmanı seçip sürükleyerek taşı") :
+                          "Sürükle · İki parmakla yakınlaştır ve döndür · Çift dokunup sıfırla");
+              }
+              private void setEnabled(TextView t,boolean on) { t.setEnabled(on); t.setAlpha(on?1f:.40f); }
+
+              private void rebuildPhotos() {
+                  photos.removeAllViews();
+                  for (int i=0;i<project.cells.size();i++) {
+                      final int index=i;
+                      FrameLayout thumbnail=new FrameLayout(this);
+                      thumbnail.setBackground(shape(SURFACE,10,i==selected?ACCENT:0));
+                      thumbnail.setPadding(dp(3),dp(3),dp(3),dp(3));
+                      thumbnail.setContentDescription((i+1)+". fotoğraf" + (i==selected?", seçili":""));
+                      thumbnail.setFocusable(true);
+                      thumbnail.addView(new View(this) {
+                          @Override protected void onDraw(Canvas c) {
+                              Photo image=new Photo(project.cells.get(index).photo.source);
+                              if (image.source.preview()==null) return;
+                              drawPhoto(c,new RectF(0,0,getWidth(),getHeight()),0,image,null,null);
+                          }
+                      },new FrameLayout.LayoutParams(-1,-1));
+                      thumbnail.setOnClickListener(v -> choose(index));
+                      LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(44),dp(44));
+                      params.rightMargin=dp(5);
+                      photos.addView(thumbnail,params);
+                  }
+              }
+
+              private void choose(int index) {
+                  if(index<0 || index>=project.cells.size()) return;
+                  if(view.waitingSwap) {
+                      view.waitingSwap=false;
+                      if(selected!=index) exchange(selected,index);
+                      else syncButtons();
+                      return;
+                  }
+                  if(selected==index) return;
+                  selected=index;
+                  rebuildPhotos(); rebuildTools(); view.invalidate(); scheduleColors();
+              }
+
+              private void exchange(int first,int second) {
+                  if(first<0 || second<0 || first==second || first>=project.cells.size() || second>=project.cells.size()) return;
+                  edit(() -> {
+                      Photo a=project.cells.get(first).photo;
+                      project.cells.get(first).photo=project.cells.get(second).photo;
+                      project.cells.get(second).photo=a;
+                      selected=second;
+                  });
+              }
+
+              private void row(LinearLayout panel,String[] labels,Runnable... actions) {
+                  LinearLayout line=line();
+                  for(int i=0;i<labels.length;i++) spaced(line,button(labels[i],false,actions[i]));
+                  HorizontalScrollView scroll = horizontal(line);
+                  LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);
+                  p.bottomMargin=dp(5);
+                  panel.addView(scroll,p);
+              }
+
+              private interface Change { void set(float value); }
+              private void slider(String label,float value,int min,int max,Change change) {
+                  LinearLayout line=line();
+                  TextView caption=text(label,12,MUTED,true);
+                  line.addView(caption,new LinearLayout.LayoutParams(dp(86),-2));
+                  SeekBar seek=new SeekBar(this);
+                  seek.setContentDescription(label);
+                  seek.setMax(max-min);
+                  seek.setProgress(Math.max(0,Math.min(max-min,Math.round(value)-min)));
+                  seek.setProgressTintList(ColorStateList.valueOf(ACCENT));
+                  seek.setThumbTintList(ColorStateList.valueOf(ACCENT));
+                  line.addView(seek,new LinearLayout.LayoutParams(0,dp(33),1));
+                  TextView number=text(String.valueOf(Math.round(value)),11,INK,false);
+                  number.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
+                  line.addView(number,new LinearLayout.LayoutParams(dp(35),-2));
+                  seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      Project before;
+                      @Override public void onStartTrackingTouch(SeekBar bar) { if(panelBefore==null) before=project.copy(); }
+                      @Override public void onProgressChanged(SeekBar bar,int progress,boolean user) {
+                          if(!user) return;
+                          if(importing) return;
+                          if(before==null && panelBefore==null) before=project.copy();
+                          change.set(progress+min); scheduleColors();
+                          number.setText(String.valueOf(progress+min)); view.invalidate();
+                          if(!bar.isPressed() && before!=null) { checkpoint(before); before=null; saveDraft(); syncButtons(); }
+                      }
+                      @Override public void onStopTrackingTouch(SeekBar bar) {
+                          if(before!=null) { checkpoint(before); before=null; saveDraft(); syncButtons(); }
+                      }
+                  });
+                  tools.addView(line);
+              }
+
+              private static final int[][] COLOR_TOOLS={{0,1,2,3,4,5,6},{7,8,9,10,11},{12,13}};
+              private ScrollView panelScroll;
+              private final Map<String,int[]> scrollPositions=new HashMap<>();
+              private String shownPanel="";
+
+              private void rebuildTools() {
+                  tabs.removeAllViews();
+                  rememberHorizontal();
+                  tools.removeAllViews();
+                  shownPanel=mode+":"+designTool+":"+colorGroup;
+                  tools.post(this::restoreHorizontal);
+                  if(tools.getParent() instanceof ScrollView) panelScroll=(ScrollView)tools.getParent();
+                  if(panelScroll!=null) {
+                      panelScroll.scrollTo(0,0);
+                      int height=dp(panelBefore==null?(project.cells.isEmpty()?62:108):146);
+                      if(panelScroll.getLayoutParams().height!=height) {
+                          android.view.ViewGroup.LayoutParams settings=panelScroll.getLayoutParams();
+                          settings.height=height; panelScroll.setLayoutParams(settings);
+                      }
+                  }
+                  if(panelBefore==null) {
+                      String[] icons={"▧","▤","◫","◉","✧"};
+                      String[] names={"Fotoğraf","Düzen","Tuval","Renk","Katman"};
+                      for(int i=0;i<names.length;i++) {
+                          final int tab=i;
+                          TextView item=button(icons[i]+"  "+names[i],i==0,() -> selectTool(tab));
+                          item.setPadding(dp(2),dp(3),dp(2),dp(3));
+                          item.setTextSize(12);
+                          LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(39),1);
+                          p.rightMargin=i==names.length-1?0:dp(4);
+                          tabs.addView(item,p);
+                      }
+                  } else {
+                      TextView cancel=button("×",false,() -> finishPanel(false));
+                      cancel.setContentDescription("Değişiklikleri iptal et");
+                      spaced(tabs,cancel);
+                      String name=mode==1?"Yerleşimi düzenle":mode==2?"Tuvali düzenle":mode==3?"Fotoğrafı düzenle":"Katmanları düzenle";
+                      TextView section=text(name,14,INK,true);
+                      section.setGravity(Gravity.CENTER);
+                      tabs.addView(section,new LinearLayout.LayoutParams(0,-2,1));
+                      TextView apply=button("✓  Uygula",true,() -> finishPanel(true));
+                      apply.setContentDescription("Değişiklikleri uygula");
+                      tabs.addView(apply);
+                  }
+                  Photo p=photo();
+                  if(mode==1) designPanel(true);
+                  else if(mode==2) designPanel(false);
+                  else if(mode==3 && p!=null) colorPanel(p);
+                  else if(mode==4 && p!=null) layerPanel();
+                  else if(p!=null) {
+                      row(tools,new String[]{p.fit?"Doldur":"Sığdır","↶ 90°","↷ 90°","Yatay ayna","Dikey ayna","Sıfırla","Değiştir","Kaldır"},
+                              () -> edit(() -> { p.fit=!p.fit; p.x=p.y=0; p.zoom=1; }),
+                              () -> edit(() -> p.rotation=degrees(p.rotation-90)),() -> edit(() -> p.rotation=degrees(p.rotation+90)),
+                              () -> edit(() -> p.flipX=!p.flipX),() -> edit(() -> p.flipY=!p.flipY),() -> edit(p::resetCrop),
+                              () -> pick(true),this::removePhoto);
+                      slider("Döndürme",p.rotation,-180,180,v -> p.rotation=v);
+                      slider("Yakınlaştır",p.zoom*100,40,500,v -> p.zoom=v/100);
+                  } else {
+                      TextView message=text("Önce kolaja bir fotoğraf ekle.",14,MUTED,false);
+                      message.setPadding(dp(6),dp(14),0,0); tools.addView(message);
+                  }
+              }
+
+              private void rememberHorizontal() {
+                  if(tools.getChildCount()==0) return;
+                  int[] positions=new int[tools.getChildCount()];
+                  for(int i=0;i<positions.length;i++) if(tools.getChildAt(i) instanceof HorizontalScrollView)
+                      positions[i]=tools.getChildAt(i).getScrollX();
+                  scrollPositions.put(shownPanel,positions);
+              }
+              private void restoreHorizontal() {
+                  int[] positions=scrollPositions.get(shownPanel);
+                  if(positions==null) return;
+                  for(int i=0;i<positions.length&&i<tools.getChildCount();i++)
+                      if(positions[i]>0 && tools.getChildAt(i) instanceof HorizontalScrollView)
+                          tools.getChildAt(i).scrollTo(positions[i],0);
+              }
+
+              private void designPanel(boolean layout) {
+                  String[] choices=layout?new String[]{"Şablonlar","Kenar","Hücreler"}:new String[]{"Oranlar","Arka plan","Kenar"};
+                  if(designTool<0||designTool>=choices.length) designTool=0;
+                  chips(tools,choices,designTool,index -> { designTool=index; rebuildTools(); });
+                  if(layout && designTool==0) {
+                      LinearLayout deck=line();
+                      for(int i=0;i<LAYOUTS.length;i++) {
+                          final int style=i;
+                          swatch(deck,LAYOUTS[i],new DesignTile(style,false),project.layout==i,
+                                  () -> edit(() -> project.arrange(style)));
+                      }
+                      tools.addView(horizontal(deck));
+                  } else if((layout && designTool==1)||(!layout && designTool==2)) {
+                      slider("İç boşluk",project.gap*1000,0,80,v -> project.gap=v/1000);
+                      slider("Dış kenar",project.margin*1000,0,200,v -> project.margin=v/1000);
+                      slider("Köşe",project.radius*1000,0,160,v -> project.radius=v/1000);
+                      slider("Çerçeve",project.border*1000,0,45,v -> project.border=v/1000);
+                      row(tools,new String[]{"Sayısal ayarlar"},this::frameDialog);
+                  } else if(layout) {
+                      row(tools,new String[]{"Yer değiştir","Öne al","Arkaya al","Hücre ölçüsü"},() -> {
+                          if(photo()!=null&&project.cells.size()>1) { view.waitingSwap=!view.waitingSwap; syncButtons(); }
+                      },() -> reorder(true),() -> reorder(false),this::cellDialog);
+                      row(tools,new String[]{"Yeni taslak"},this::newDraft);
+                  } else if(designTool==0) {
+                      LinearLayout deck=line();
+                      for(int i=0;i<RATIOS.length;i++) {
+                          final int at=i;
+                          boolean selected=(long)project.rw*SIZES[i][1]==(long)project.rh*SIZES[i][0];
+                          swatch(deck,RATIOS[i],new DesignTile(i,true),selected,
+                                  () -> edit(() -> { project.rw=SIZES[at][0]; project.rh=SIZES[at][1]; }));
+                      }
+                      swatch(deck,"Özel",null,false,this::dimensionDialog);
+                      swatch(deck,"Çevir",null,false,() -> edit(() -> {
+                          int w=project.rw; project.rw=project.rh; project.rh=w;
+                      }));
+                      tools.addView(horizontal(deck));
+                  } else {
+                      LinearLayout deck=line();
+                      int[] colors={0xfff3f0fa,Color.WHITE,0xff121a1a,0xff244e50,0xffefddbe,0xffd1e2d5,0xffe7ddf6,0xfff4c9b9};
+                      String[] names={"Lavanta","Beyaz","Gece","Deniz","Kum","Adaçayı","Lila","Şeftali"};
+                      for(int i=0;i<colors.length;i++) {
+                          final int color=colors[i];
+                          View patch=new View(this); patch.setBackground(shape(color,10,0));
+                          swatch(deck,names[i],patch,project.background==color && project.backgroundEnd==color,
+                                  () -> edit(() -> project.background=project.backgroundEnd=color));
+                      }
+                      swatch(deck,"Özel",null,false,this::backgroundDialog);
+                      tools.addView(horizontal(deck));
+                  }
+              }
+
+              private final class DesignTile extends View {
+                  final int index;
+                  final boolean ratio;
+                  final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+                  DesignTile(int index,boolean ratio) { super(MainActivity.this); this.index=index; this.ratio=ratio; }
+                  @Override protected void onDraw(Canvas canvas) {
+                      float w=getWidth(),h=getHeight();
+                      paint.setColor(ACCENT);
+                      if(ratio) {
+                          float value=(float)SIZES[index][0]/SIZES[index][1];
+                          float width=Math.min(w-dp(13),(h-dp(8))*value),height=width/value;
+                          paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(dp(2));
+                          canvas.drawRoundRect((w-width)/2,(h-height)/2,(w+width)/2,(h+height)/2,dp(3),dp(3),paint);
+                          paint.setStyle(Paint.Style.FILL);
+                          return;
+                      }
+                      RectF[] boxes=LayoutLibrary.boxes(project.cells.isEmpty()?5:project.cells.size(),index);
+                      float size=Math.min(w,h)-dp(3),left=(w-size)/2,top=(h-size)/2;
+                      for(int i=0;i<boxes.length;i++) {
+                          RectF b=index==4&&!project.cells.isEmpty()?project.cells.get(i).box:boxes[i];
+                          RectF tile=new RectF(left+b.left*size,top+b.top*size,left+b.right*size,top+b.bottom*size);
+                          if(tile.width()>dp(3)&&tile.height()>dp(3)) tile.inset(dp(.7f),dp(.7f));
+                          paint.setColor(i%2==0?0xff78a99f:0xff3e6662);
+                          canvas.drawRect(tile,paint);
+                          if(i<project.cells.size()) drawPhoto(canvas,tile,0,new Photo(project.cells.get(i).photo.source),null,null);
+                      }
+                  }
+              }
+
+              private interface Select { void pick(int index); }
+
+              private void chips(LinearLayout parent,String[] titles,int active,Select select) {
+                  LinearLayout buttons=line();
+                  for(int i=0;i<titles.length;i++) {
+                      final int index=i;
+                      TextView chip=button(titles[i],i==active,() -> select.pick(index));
+                      chip.setMinHeight(dp(32)); chip.setTextSize(12);
+                      chip.setSelected(i==active);
+                      spaced(buttons,chip);
+                  }
+                  LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);
+                  space.bottomMargin=dp(5);
+                  parent.addView(horizontal(buttons),space);
+              }
+
+              private void swatch(LinearLayout owner,String label,View graphic,boolean selected,Runnable action) {
+                  LinearLayout tile=column();
+                  tile.setPadding(dp(5),dp(3),dp(5),dp(3));
+                  tile.setGravity(Gravity.CENTER);
+                  tile.setBackground(shape(selected?0xff244d45:SURFACE,11,selected?ACCENT:0));
+                  if(graphic!=null) tile.addView(graphic,new LinearLayout.LayoutParams(dp(44),dp(41)));
+                  TextView caption=text(label,10,INK,true); caption.setGravity(Gravity.CENTER); caption.setSingleLine();
+                  tile.addView(caption,new LinearLayout.LayoutParams(-1,dp(19)));
+                  tile.setContentDescription(label+(selected?", seçili":""));
+                  tile.setFocusable(true);
+                  tile.setOnClickListener(v -> action.run());
+                  LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(76),dp(69));
+                  lp.rightMargin=dp(5); owner.addView(tile,lp);
+              }
+
+              private void colorPanel(Photo p) {
+                  LinearLayout groups=line();
+                  String[] groupsText={"Işık","Renk","Detay","Filtre"};
+                  for(int i=0;i<groupsText.length;i++) {
+                      final int group=i;
+                      TextView tab=button(groupsText[i],i==colorGroup,() -> { colorGroup=group; colorTool=0; rebuildTools(); });
+                      tab.setMinHeight(dp(32)); tab.setTextSize(12); tab.setPadding(dp(7),dp(3),dp(7),dp(3));
+                      spaced(groups,tab);
+                  }
+                  TextView compare=button("Önce",false,() -> { view.compare=!view.compare; view.invalidate(); });
+                  compare.setMinHeight(dp(32)); compare.setTextSize(12);
+                  compare.setContentDescription("Orijinal renklerle karşılaştır");
+                  compare.setOnTouchListener((v,event) -> {
+                      switch(event.getActionMasked()) {
+                          case MotionEvent.ACTION_DOWN: view.compare=true; view.invalidate(); return true;
+                          case MotionEvent.ACTION_UP:
+                          case MotionEvent.ACTION_CANCEL: view.compare=false; view.invalidate(); return true;
+                          default: return true;
+                      }
+                  });
+                  spaced(groups,compare);
+                  tools.addView(horizontal(groups));
+                  if(colorGroup==3) {
+                      slider("Filtre gücü",p.intensity,0,100,value -> p.intensity=Math.round(value));
+                      chips(tools,ToneKernel.LOOKS,p.look,index -> edit(() -> { p.look=index; if(p.intensity==0) p.intensity=100; }));
+                  } else {
+                      int[] indices=COLOR_TOOLS[colorGroup];
+                      colorTool=Math.min(colorTool,indices.length-1);
+                      int id=indices[colorTool];
+                      slider(ToneKernel.LABELS[id],p.tone[id],ToneKernel.signed(id)?-100:0,100,
+                              value -> p.tone[id]=Math.round(value));
+                      String[] choices=new String[indices.length];
+                      for(int i=0;i<indices.length;i++) choices[i]=ToneKernel.LABELS[indices[i]];
+                      chips(tools,choices,colorTool,index -> { colorTool=index; rebuildTools(); });
+                  }
+                  row(tools,new String[]{"Ayarı sıfırla","Tümünü sıfırla","Tüm fotoğraflara uygula"},
+                          () -> edit(() -> {
+                              if(colorGroup==3) { p.look=0; p.intensity=100; }
+                              else p.tone[COLOR_TOOLS[colorGroup][colorTool]]=0;
+                          }),() -> edit(p::resetTone),() -> edit(() -> {
+                              for(Cell cell:project.cells) {
+                                  cell.photo.tone=p.tone.clone();
+                                  cell.photo.look=p.look;
+                                  cell.photo.intensity=p.intensity;
+                              }
+                          }));
+              }
+
+              private float layerX,layerY;
+              private boolean layerDrag;
+              private CanvasLayer stroke;
+
+              private void layerPanel() {
+                  row(tools,new String[]{"＋ Metin","✧ Çıkartma",brushMode?"Çizimi bitir":"✎ Çiz","Renk seç"},
+                          () -> textLayer(null),this::stickerDialog,() -> {
+                              brushMode=!brushMode;
+                              activeLayer=-1;
+                              rebuildTools(); syncButtons(); view.invalidate();
+                          },this::layerColor);
+                  CanvasLayer selected=activeLayer>=0&&activeLayer<project.layers.size()?project.layers.get(activeLayer):null;
+                  if(selected!=null && selected.points==null) {
+                      slider("Boyut",selected.size*1000,25,250,v -> selected.size=v/1000);
+                      row(tools,new String[]{"Metni düzenle","Öne al","Sil"},() -> textLayer(selected),this::layerToFront,this::deleteLayer);
+                  } else if(selected!=null) {
+                      slider("Kalınlık",selected.size*1000,3,70,v -> selected.size=v/1000);
+                      row(tools,new String[]{"Öne al","Sil"},this::layerToFront,this::deleteLayer);
+                  } else {
+                      slider("Fırça boyutu",brushSize*1000,3,70,v -> brushSize=v/1000);
+                  }
+              }
+              private void layerToFront() {
+                  if(activeLayer<0 || activeLayer>=project.layers.size()) return;
+                  edit(() -> { project.layers.add(project.layers.remove(activeLayer)); activeLayer=project.layers.size()-1; });
+              }
+              private void deleteLayer() {
+                  if(activeLayer<0 || activeLayer>=project.layers.size()) return;
+                  edit(() -> { project.layers.remove(activeLayer); activeLayer=-1; });
+              }
+              private void textLayer(CanvasLayer layer) {
+                  if(layer==null && project.layers.size()>=48) { toast("Bu kolajda en fazla 48 katman kullanılabilir."); return; }
+                  LinearLayout body=form();
+                  EditText input=new EditText(this);
+                  input.setSingleLine(true); input.setText(layer==null?"":layer.text);
+                  input.setHint("Kolajına yazı ekle"); input.setContentDescription("Katman metni");
+                  input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(100)});
+                  body.addView(input);
+                  AlertDialog d=new AlertDialog.Builder(this).setTitle(layer==null?"Metin ekle":"Metni düzenle").setView(body)
+                          .setNegativeButton("Vazgeç",null).setPositiveButton("Uygula",null).create();
+                  d.setOnShowListener(x -> d.getButton(-1).setOnClickListener(v -> {
+                      String value=input.getText().toString().trim();
+                      if(value.isEmpty()) { input.setError("Bir metin yaz."); return; }
+                      if(layer==null) addText(value); else edit(() -> layer.text=value);
+                      d.dismiss();
+                  }));
+                  d.show();
+              }
+              private void addText(String value) {
+                  if(project.layers.size()>=48) { toast("Bu kolajda en fazla 48 katman kullanılabilir."); return; }
+                  edit(() -> {
+                      CanvasLayer layer=new CanvasLayer(); layer.text=value;
+                      project.layers.add(layer); activeLayer=project.layers.size()-1; brushMode=false;
+                  });
+              }
+              private void stickerDialog() {
+                  String[] options={"✦","♥","☀","★","❋","✓","☾","✿","✈","♫","☕","☺"};
+                  new AlertDialog.Builder(this).setTitle("Kolaja çıkartma ekle").setItems(options,(dialog,index) -> addText(options[index]))
+                          .setNegativeButton("Vazgeç",null).show();
+              }
+              private void layerColor() {
+                  String[] options={"Beyaz","Siyah","Nane","Gül","Altın","Mavi","Turuncu"};
+                  int[] colors={Color.WHITE,0xff101919,ACCENT,0xfff6a8be,0xffffdc83,0xff90bbff,0xfff6aa84};
+                  new AlertDialog.Builder(this).setTitle(brushMode?"Fırça rengi":"Katman rengi").setItems(options,(d,index) -> {
+                      if(!brushMode&&activeLayer>=0 && activeLayer<project.layers.size())
+                          edit(() -> project.layers.get(activeLayer).color=colors[index]);
+                      else brushColor=colors[index];
+                  }).setNegativeButton("Vazgeç",null).show();
+              }
+
+              private boolean layerTouch(int action,float x,float y) {
+                  if(importing || exporting) return true;
+                  RectF board=view.board;
+                  if(board.isEmpty()) return true;
+                  float u=clamp((x-board.left)/board.width(),0,1), v=clamp((y-board.top)/board.height(),0,1);
+                  if(action==MotionEvent.ACTION_DOWN) {
+                      if(!board.contains(x,y)) return true;
+                      layerDrag=false;
+                      layerX=u; layerY=v;
+                      if(brushMode) {
+                          if(project.layers.size()>=48) { toast("Katman sınırına ulaştın."); return true; }
+                          stroke=new CanvasLayer();
+                          stroke.x=stroke.y=0; stroke.color=brushColor; stroke.size=brushSize;
+                          stroke.points=new ArrayList<>(); stroke.points.add(new PointF(u,v));
+                          project.layers.add(stroke); activeLayer=project.layers.size()-1;
+                      } else {
+                          activeLayer=-1; layerDrag=true;
+                          for(int i=project.layers.size()-1;i>=0;i--) {
+                              if(project.layers.get(i).bounds(board).contains(x,y)) { activeLayer=i; break; }
+                          }
+                          rebuildTools();
+                      }
+                      view.invalidate();
+                  } else if(action==MotionEvent.ACTION_MOVE) {
+                      if(stroke!=null && stroke.points.size()<1200) {
+                          PointF prior=stroke.points.get(stroke.points.size()-1);
+                          if(Math.hypot((u-prior.x)*board.width(),(v-prior.y)*board.height())>=dp(2))
+                              stroke.points.add(new PointF(u,v));
+                      } else if(layerDrag && activeLayer>=0 && activeLayer<project.layers.size()) {
+                          CanvasLayer chosen=project.layers.get(activeLayer);
+                          chosen.x=clamp(chosen.x+u-layerX,chosen.points==null?0:-1,1);
+                          chosen.y=clamp(chosen.y+v-layerY,chosen.points==null?0:-1,1);
+                      }
+                      layerX=u; layerY=v; view.invalidate();
+                  } else if(action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL) {
+                      if(action==MotionEvent.ACTION_CANCEL && stroke!=null) { project.layers.remove(stroke); activeLayer=-1; }
+                      stroke=null; layerDrag=false; rebuildTools(); view.invalidate();
+                  }
+                  return true;
+              }
+
+              private void reorder(boolean front) {
+                  if(photo()==null || project.cells.size()<2) return;
+                  int to=front?project.cells.size()-1:0;
+                  if(selected==to) return;
+                  edit(() -> { project.layout=4; project.cells.add(to,project.cells.remove(selected)); selected=to; });
+              }
+              private LinearLayout form() {
+                  LinearLayout form=column();
+                  form.setPadding(dp(23),dp(5),dp(23),dp(10));
+                  return form;
+              }
+              private EditText field(LinearLayout form,String label,int value) {
+                  TextView caption=text(label,13,INK,true);
+                  form.addView(caption);
+                  EditText input=new EditText(this);
+                  input.setSingleLine(true);
+                  input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+                  input.setText(String.valueOf(value));
+                  input.setSelectAllOnFocus(true);
+                  input.setContentDescription(label);
+                  form.addView(input);
+                  return input;
+              }
+              private int integer(EditText field) {
+                  try { return Integer.parseInt(field.getText().toString()); }
+                  catch(NumberFormatException invalid) { return -1; }
+              }
+              private void dimensionDialog() {
+                  LinearLayout form=form();
+                  EditText w=field(form,"Genişlik",project.rw),h=field(form,"Yükseklik",project.rh);
+                  AlertDialog d=new AlertDialog.Builder(this).setTitle("Özel oran").setView(form)
+                          .setNegativeButton("Vazgeç",null).setPositiveButton("Uygula",null).create();
+                  d.setOnShowListener(x -> d.getButton(-1).setOnClickListener(v -> {
+                      int a=integer(w),b=integer(h);
+                      if(a<1 || b<1 || a>MAX_SIDE || b>MAX_SIDE || a>20L*b || b>20L*a) {
+                          h.setError("1–16000 arası ve en fazla 20:1 oran gir."); return;
+                      }
+                      edit(() -> { project.rw=a; project.rh=b; }); d.dismiss();
+                  }));
+                  d.show();
+              }
+              private void cellDialog() {
+                  if(photo()==null) { toast("Önce bir fotoğraf seç."); return; }
+                  Cell cell=project.cells.get(selected);
+                  LinearLayout form=form();
+                  EditText w=field(form,"Genişlik (% tuval)",Math.round(cell.box.width()*100));
+                  EditText h=field(form,"Yükseklik (% tuval)",Math.round(cell.box.height()*100));
+                  AlertDialog d=new AlertDialog.Builder(this).setTitle("Hücre ölçüsü").setView(form)
+                          .setNegativeButton("Vazgeç",null).setPositiveButton("Uygula",null).create();
+                  d.setOnShowListener(x -> d.getButton(-1).setOnClickListener(v -> {
+                      int a=integer(w),b=integer(h);
+                      if(a<8 || b<8 || a>100 || b>100) { h.setError("%8–100 arasında bir ölçü gir."); return; }
+                      edit(() -> {
+                          RectF r=cell.box;
+                          float left=clamp(r.left,0,1-a/100f),top=clamp(r.top,0,1-b/100f);
+                          r.set(left,top,left+a/100f,top+b/100f); project.layout=4;
+                      });
+                      d.dismiss();
+                  }));
+                  d.show();
+              }
+              private void frameDialog() {
+                  LinearLayout form=form();
+                  EditText gap=field(form,"İç boşluk (‰)",Math.round(project.gap*1000));
+                  EditText margin=field(form,"Dış kenar (‰)",Math.round(project.margin*1000));
+                  EditText radius=field(form,"Köşe yuvarlaklığı (‰)",Math.round(project.radius*1000));
+                  EditText border=field(form,"Beyaz çerçeve (‰)",Math.round(project.border*1000));
+                  AlertDialog d=new AlertDialog.Builder(this).setTitle("Boşluk ve kenarlar").setView(form)
+                          .setNegativeButton("Vazgeç",null).setPositiveButton("Uygula",null).create();
+                  d.setOnShowListener(x -> d.getButton(-1).setOnClickListener(v -> {
+                      int a=integer(gap),b=integer(margin),c=integer(radius),e=integer(border);
+                      if(a<0||a>80||b<0||b>200||c<0||c>160||e<0||e>45) {
+                          border.setError("Sınırlar sırasıyla 0–80, 0–200, 0–160 ve 0–45."); return;
+                      }
+                      edit(() -> { project.gap=a/1000f; project.margin=b/1000f; project.radius=c/1000f; project.border=e/1000f; });
+                      d.dismiss();
+                  }));
+                  d.show();
+              }
+              private void backgroundDialog() {
+                  String[] names={"Açık lavanta","Beyaz","Gece","Kömür","Kum","Adaçayı","Gün batımı","Lavanta geçişi","Özel renk"};
+                  int[] first={0xfff3f0fa,Color.WHITE,0xff161521,0xff242424,0xffede2d1,0xffd1e2d5,0xfff7a38f,0xffbea2ee};
+                  int[] last={first[0],first[1],first[2],first[3],first[4],first[5],0xffe9b2e7,0xffeadffb};
+                  new AlertDialog.Builder(this).setTitle("Arka plan").setItems(names,(dialog,i) -> {
+                      if(i<first.length) edit(() -> { project.background=first[i]; project.backgroundEnd=last[i]; });
+                      else {
+                          LinearLayout form=form();
+                          EditText value=new EditText(this); value.setSingleLine(true);
+                          value.setText(String.format(Locale.ROOT,"#%06X",project.background&0xffffff));
+                          value.setContentDescription("Renk kodu");
+                          form.addView(value);
+                          AlertDialog custom=new AlertDialog.Builder(this).setTitle("Özel renk").setView(form)
+                                  .setNegativeButton("Vazgeç",null).setPositiveButton("Uygula",null).create();
+                          custom.setOnShowListener(x -> custom.getButton(-1).setOnClickListener(v -> {
+                              String color=value.getText().toString().trim();
+                              if(!color.matches("#[0-9a-fA-F]{6}")) { value.setError("#RRGGBB biçiminde renk gir."); return; }
+                              edit(() -> project.background=project.backgroundEnd=Color.parseColor(color)); custom.dismiss();
+                          }));
+                          custom.show();
+                      }
+                  }).setNegativeButton("Kapat",null).show();
+              }
+              private void removePhoto() {
+                  if(photo()==null) return;
+                  edit(() -> {
+                      project.cells.remove(selected);
+                      project.arrange(project.layout);
+                      selected=Math.min(selected,project.cells.size()-1);
+                  });
+              }
+              private void newDraft() {
+                  if(importing) return;
+                  new AlertDialog.Builder(this).setTitle("Yeni taslak")
+                          .setMessage("Açık kolaj temizlenir. Geri Al ile tekrar açabilirsin.")
+                          .setNegativeButton("Vazgeç",null).setPositiveButton("Yeni taslak",(d,i) ->
+                                  edit(() -> { project=new Project(); selected=-1; view.waitingSwap=false; })).show();
+              }
+              private void toast(String message) { Toast.makeText(this,message,Toast.LENGTH_SHORT).show(); }
+              private static int gcd(int a,int b) { while(b!=0) { int next=a%b; a=b; b=next; } return a; }
+              private static float degrees(float angle) { return ((angle+180)%360+360)%360-180; }
+
+              private static RectF box(Project p,Cell cell,RectF board) {
+                  float unit=Math.min(board.width(),board.height());
+                  float margin=p.margin*unit;
+                  float width=board.width()-2*margin,height=board.height()-2*margin;
+                  float left=board.left+margin+cell.box.left*width,top=board.top+margin+cell.box.top*height;
+                  float right=board.left+margin+cell.box.right*width,bottom=board.top+margin+cell.box.bottom*height;
+                  float horizontal=Math.min(p.gap*unit/2,(right-left)*.22f);
+                  float vertical=Math.min(p.gap*unit/2,(bottom-top)*.22f);
+                  return new RectF(left+(cell.box.left>0?horizontal:0),top+(cell.box.top>0?vertical:0),
+                          right-(cell.box.right<1?horizontal:0),bottom-(cell.box.bottom<1?vertical:0));
+              }
+
+              private static Matrix placement(Photo p,RectF rect) {
+                  Source s=p.source;
+                  float w=s.sideways()?s.height:s.width, h=s.sideways()?s.width:s.height;
+                  double angle=Math.toRadians(p.rotation);
+                  float sin=(float)Math.abs(Math.sin(angle)),cos=(float)Math.abs(Math.cos(angle));
+                  float scale=p.fit
+                          ? Math.min(rect.width()/(w*cos+h*sin),rect.height()/(w*sin+h*cos))
+                          : Math.max((rect.width()*cos+rect.height()*sin)/w,(rect.width()*sin+rect.height()*cos)/h);
+                  scale*=p.zoom;
+                  Matrix result=s.upright();
+                  result.postTranslate(-w/2,-h/2);
+                  result.postScale(p.flipX?-scale:scale,p.flipY?-scale:scale);
+                  result.postRotate(p.rotation);
+                  result.postTranslate(rect.centerX()+p.x*rect.width(),rect.centerY()+p.y*rect.height());
+                  return result;
+              }
+
+              private static void drawPhoto(Canvas c,RectF r,float radius,Photo photo,Bitmap region,Rect original) {
+                  Bitmap bitmap=region==null?photo.source.preview():region;
+                  if(bitmap==null || r.width()<=0 || r.height()<=0) return;
+                  Matrix transform=placement(photo,r);
+                  Matrix input=new Matrix();
+                  int w=original==null?photo.source.width:original.width();
+                  int h=original==null?photo.source.height:original.height();
+                  input.setScale((float)w/bitmap.getWidth(),(float)h/bitmap.getHeight());
+                  if(original!=null) input.postTranslate(original.left,original.top);
+                  input.postConcat(transform);
+                  int saved=c.save();
+                  Path clip=new Path();
+                  clip.addRoundRect(r,radius,radius,Path.Direction.CW);
+                  c.clipPath(clip);
+                  c.drawBitmap(bitmap,input,new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG));
+                  c.restoreToCount(saved);
+              }
+
+              private static void background(Canvas c,Project p,RectF board) {
+                  Paint paint=new Paint();
+                  if(p.background==p.backgroundEnd) paint.setColor(p.background);
+                  else paint.setShader(new LinearGradient(board.left,board.top,board.right,board.bottom,
+                          p.background,p.backgroundEnd,Shader.TileMode.CLAMP));
+                  c.drawRect(board,paint);
+              }
+
+              private static float corner(Project p,RectF board,RectF cell) {
+                  return Math.min(p.radius*Math.min(board.width(),board.height()),Math.min(cell.width(),cell.height())/2);
+              }
+
+              private static RectF framed(Canvas c,Project p,RectF board,RectF rect) {
+                  if(p.border<=0) return rect;
+                  Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+                  paint.setColor(Color.WHITE);
+                  float corner=corner(p,board,rect);
+                  c.drawRoundRect(rect,corner,corner,paint);
+                  RectF inner=new RectF(rect);
+                  float border=Math.min(p.border*Math.min(board.width(),board.height()),Math.min(rect.width(),rect.height())*.26f);
+                  inner.inset(border,border);
+                  return inner;
+              }
+
+              private final class Studio extends View {
+                  final RectF board=new RectF();
+                  final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+                  final int slop;
+                  int active=-1, handle=-1, primary=-1, neighbour=-1, divider=-1;
+                  float downX, downY, lastX, lastY, distance, angle, focusX, focusY;
+                  long lastTap;
+                  float tapX,tapY;
+                  int tappedCell=-1;
+                  boolean moved,pinch,holding,waitingSwap,compare;
+                  Project before;
+                  final Runnable longPress=() -> {
+                      if(active>=0 && !moved && !pinch && project.cells.size()>1) {
+                          holding=true; lastTap=0; performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                          tip.setText("Başka bir fotoğrafa sürükleyip bırak");
+                          invalidate();
+                      }
+                  };
+
+                  Studio() {
+                      super(MainActivity.this);
+                      slop=ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
+                      setContentDescription("Kolaj tuvali. Fotoğraf seçmek için aşağıdaki küçük resimleri de kullanabilirsin.");
+                      setFocusable(true);
+                      setClickable(true);
+                  }
+
+                  @Override protected void onDraw(Canvas c) {
+                      super.onDraw(c);
+                      float ratio=(float)project.rw/project.rh;
+                      float w=Math.max(1,getWidth()-dp(28)),h=Math.max(1,getHeight()-dp(18));
+                      if(w/h>ratio) w=h*ratio; else h=w/ratio;
+                      board.set((getWidth()-w)/2,(getHeight()-h)/2,(getWidth()+w)/2,(getHeight()+h)/2);
+                      if(project.cells.isEmpty()) {
+                          float tileWidth=Math.min(getWidth()-dp(36),dp(350));
+                          float tileHeight=Math.min(getHeight()-dp(22),dp(212));
+                          if(tileWidth<=0 || tileHeight<=0) return;
+                          RectF tile=new RectF((getWidth()-tileWidth)/2,(getHeight()-tileHeight)/2,
+                                  (getWidth()+tileWidth)/2,(getHeight()+tileHeight)/2);
+                          paint.setColor(PANEL);
+                          c.drawRoundRect(tile,dp(22),dp(22),paint);
+                          paint.setColor(SURFACE);
+                          float center=tile.centerX(), top=tile.centerY()-dp(52);
+                          c.drawRoundRect(center-dp(28),top,center+dp(28),top+dp(48),dp(12),dp(12),paint);
+                          paint.setColor(ACCENT); paint.setStrokeWidth(dp(2));
+                          c.drawLine(center-dp(8),top+dp(24),center+dp(8),top+dp(24),paint);
+                          c.drawLine(center,top+dp(16),center,top+dp(32),paint);
+                          paint.setTextAlign(Paint.Align.CENTER); paint.setTypeface(Typeface.create("sans-serif-medium",0));
+                          paint.setTextSize(dp(18)); paint.setColor(INK);
+                          c.drawText("Fotoğraflarını ekle",center,tile.centerY()+dp(25),paint);
+                          paint.setTextSize(dp(12)); paint.setColor(MUTED);
+                          c.drawText("Galerinden bir veya birden fazla fotoğraf seç",center,tile.centerY()+dp(47),paint);
+                          return;
+                      }
+                      int saved=c.save();
+                      c.clipRect(board);
+                      background(c,project,board);
+                      for(int i=0;i<project.cells.size();i++) {
+                          Cell item=project.cells.get(i);
+                          RectF outer=box(project,item,board),inner=framed(c,project,board,outer);
+                          Photo p=item.photo;
+                          Bitmap preview=(!compare||i!=selected)?p.liveColor:null;
+                          drawPhoto(c,inner,corner(project,board,inner),p,preview,null);
+                      }
+                      for(CanvasLayer layer:project.layers) layer.draw(c,board);
+                      c.restoreToCount(saved);
+                      if(mode==4) {
+                          if(activeLayer>=0 && activeLayer<project.layers.size() && !brushMode) {
+                              paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(dp(2)); paint.setColor(ACCENT);
+                              c.drawRect(project.layers.get(activeLayer).bounds(board),paint); paint.setStyle(Paint.Style.FILL);
+                          }
+                          return;
+                      }
+                      if(selected<0 || selected>=project.cells.size()) return;
+                      RectF area=box(project,project.cells.get(selected),board);
+                      paint.setColor(holding ? Color.WHITE : ACCENT);
+                      paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(dp(2));
+                      c.drawRoundRect(area,corner(project,board,area),corner(project,board,area),paint);
+                      paint.setStyle(Paint.Style.FILL);
+                      if(mode==1) {
+                          c.drawCircle(area.left,area.top,dp(5),paint);
+                          c.drawCircle(area.right,area.top,dp(5),paint);
+                          c.drawCircle(area.left,area.bottom,dp(5),paint);
+                          c.drawCircle(area.right,area.bottom,dp(5),paint);
+                      }
+                  }
+
+                  private int hit(float x,float y) {
+                      for(int i=project.cells.size()-1;i>=0;i--) if(box(project,project.cells.get(i),board).contains(x,y)) return i;
+                      return -1;
+                  }
+
+                  private int cornerHit(float x,float y,RectF r) {
+                      float threshold=dp(19);
+                      float[] xs={r.left,r.right,r.left,r.right},ys={r.top,r.top,r.bottom,r.bottom};
+                      int result=-1;
+                      for(int i=0;i<4;i++) {
+                          float d=(float)Math.hypot(x-xs[i],y-ys[i]);
+                          if(d<threshold) { result=i; threshold=d; }
+                      }
+                      return result;
+                  }
+
+                  private void findDivider(float x,float y) {
+                      if(selected<0) return;
+                      Cell current=project.cells.get(selected);
+                      RectF r=current.box;
+                      RectF shown=box(project,current,board);
+                      float edge=dp(11);
+                      if(y>shown.top+edge && y<shown.bottom-edge) {
+                          if(r.left>0 && Math.abs(x-shown.left)<edge) divider=0;
+                          else if(r.right<1 && Math.abs(x-shown.right)<edge) divider=1;
+                      }
+                      if(divider<0 && x>shown.left+edge && x<shown.right-edge) {
+                          if(r.top>0 && Math.abs(y-shown.top)<edge) divider=2;
+                          else if(r.bottom<1 && Math.abs(y-shown.bottom)<edge) divider=3;
+                      }
+                      if(divider<0) return;
+                      for(int i=0;i<project.cells.size();i++) {
+                          if(i==selected) continue;
+                          RectF other=project.cells.get(i).box;
+                          boolean rows=same(r.top,other.top) && same(r.bottom,other.bottom);
+                          boolean columns=same(r.left,other.left) && same(r.right,other.right);
+                          boolean match=divider==0 ? rows && same(r.left,other.right) :
+                                  divider==1 ? rows && same(r.right,other.left) :
+                                  divider==2 ? columns && same(r.top,other.bottom) : columns && same(r.bottom,other.top);
+                          if(match) { neighbour=i; active=selected; return; }
+                      }
+                      divider=-1;
+                  }
+
+                  private boolean same(float a,float b) { return Math.abs(a-b)<.0001f; }
+
+                  @Override public boolean performClick() { super.performClick(); return true; }
+
+                  @Override public boolean onTouchEvent(MotionEvent event) {
+                      int action=event.getActionMasked();
+                      float x=event.getX(),y=event.getY();
+                      if(mode==4 && !project.cells.isEmpty()) return layerTouch(action,x,y);
+                      if(action==MotionEvent.ACTION_DOWN) {
+                          if(importing || exporting) return true;
+                          if(project.cells.isEmpty()) { performClick(); openGallery(null); return true; }
+                          active=hit(x,y); handle=-1; divider=-1; neighbour=-1;
+                          if(waitingSwap) { choose(active); active=-1; return true; }
+                          if(mode==1 && selected>=0) {
+                              handle=cornerHit(x,y,box(project,project.cells.get(selected),board));
+                              if(handle>=0) active=selected;
+                              else findDivider(x,y);
+                          }
+                          if(active<0) return true;
+                          choose(active);
+                          downX=lastX=x; downY=lastY=y;
+                          primary=event.getPointerId(0);
+                          before=null; moved=false; pinch=false; holding=false;
+                          if(handle<0 && divider<0) postDelayed(longPress,ViewConfiguration.getLongPressTimeout());
+                          return true;
+                      }
+                      if(active<0) return true;
+                      if(action==MotionEvent.ACTION_POINTER_DOWN && event.getPointerCount()==2) {
+                          removeCallbacks(longPress);
+                          if(holding || mode==1) return true;
+                          pinch=true; moved=true;
+                          if(before==null) before=project.copy();
+                          measure(event);
+                          return true;
+                      }
+                      if(action==MotionEvent.ACTION_POINTER_UP) {
+                          if(pinch) {
+                              int remaining=event.getActionIndex()==0?1:0;
+                              lastX=event.getX(remaining); lastY=event.getY(remaining);
+                              primary=event.getPointerId(remaining);
+                              pinch=false;
+                          }
+                          return true;
+                      }
+                      if(action==MotionEvent.ACTION_MOVE) {
+                          if(holding) return true;
+                          Cell cell=project.cells.get(active);
+                          int index=event.findPointerIndex(primary);
+                          if(index<0) return true;
+                          x=event.getX(index); y=event.getY(index);
+                          if(pinch && event.getPointerCount()==2) {
+                              float oldDistance=distance,oldAngle=angle,oldX=focusX,oldY=focusY;
+                              measure(event);
+                              RectF rect=box(project,cell,board);
+                              Photo p=cell.photo;
+                              float newZoom=clamp(p.zoom*distance/oldDistance,.4f,5f);
+                              float rotationChange=degrees(angle-oldAngle);
+                              double angleRad=Math.toRadians(rotationChange);
+                              float multiplier=newZoom/p.zoom;
+                              float cx=rect.centerX()+p.x*rect.width()-oldX,cy=rect.centerY()+p.y*rect.height()-oldY;
+                              float nextX=focusX+multiplier*(float)(cx*Math.cos(angleRad)-cy*Math.sin(angleRad));
+                              float nextY=focusY+multiplier*(float)(cx*Math.sin(angleRad)+cy*Math.cos(angleRad));
+                              p.x=clamp((nextX-rect.centerX())/rect.width(),-2,2);
+                              p.y=clamp((nextY-rect.centerY())/rect.height(),-2,2);
+                              p.zoom=newZoom;
+                              p.rotation=degrees(p.rotation+rotationChange);
+                              invalidate();
+                              return true;
+                          }
+                          if(event.getPointerCount()>1) return true;
+                          if(!moved && Math.hypot(x-downX,y-downY)<slop) return true;
+                          removeCallbacks(longPress);
+                          moved=true;
+                          if(before==null) before=project.copy();
+                          float dx=x-lastX,dy=y-lastY;
+                          lastX=x; lastY=y;
+                          if(mode==1) {
+                              float edge=project.margin*Math.min(board.width(),board.height());
+                              dx/=Math.max(1,board.width()-2*edge); dy/=Math.max(1,board.height()-2*edge);
+                              RectF r=cell.box;
+                              if(divider>=0) {
+                                  RectF other=project.cells.get(neighbour).box;
+                                  if(divider==0) r.left=other.right=clamp(r.left+dx,other.left+.05f,r.right-.05f);
+                                  else if(divider==1) r.right=other.left=clamp(r.right+dx,r.left+.05f,other.right-.05f);
+                                  else if(divider==2) r.top=other.bottom=clamp(r.top+dy,other.top+.05f,r.bottom-.05f);
+                                  else r.bottom=other.top=clamp(r.bottom+dy,r.top+.05f,other.bottom-.05f);
+                              } else if(handle>=0) {
+                                  float minW=Math.min(.08f,r.width()),minH=Math.min(.08f,r.height());
+                                  if(handle%2==0) r.left=clamp(r.left+dx,0,r.right-minW);
+                                  else r.right=clamp(r.right+dx,r.left+minW,1);
+                                  if(handle<2) r.top=clamp(r.top+dy,0,r.bottom-minH);
+                                  else r.bottom=clamp(r.bottom+dy,r.top+minH,1);
+                              } else {
+                                  r.offset(clamp(dx,-r.left,1-r.right),clamp(dy,-r.top,1-r.bottom));
+                              }
+                              project.layout=4;
+                          } else {
+                              RectF frame=box(project,cell,board);
+                              cell.photo.x=clamp(cell.photo.x+dx/frame.width(),-2,2);
+                              cell.photo.y=clamp(cell.photo.y+dy/frame.height(),-2,2);
+                          }
+                          invalidate();
+                          return true;
+                      }
+                      if(action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL) {
+                          removeCallbacks(longPress);
+                          if(action==MotionEvent.ACTION_CANCEL) {
+                              if(before!=null) { project=before; refresh(); }
+                          } else if(holding) {
+                              exchange(active,hit(x,y));
+                          } else if(moved && before!=null) {
+                              if(panelBefore==null) { checkpoint(before); committed(); } else refresh();
+                              lastTap=0;
+                          } else {
+                              performClick();
+                              long now=event.getEventTime();
+                              if(active==tappedCell && now-lastTap<=ViewConfiguration.getDoubleTapTimeout()
+                                      && Math.hypot(x-tapX,y-tapY)<dp(38)) {
+                                  Photo p=project.cells.get(active).photo;
+                                  edit(p::resetCrop); lastTap=0; tappedCell=-1;
+                              } else { lastTap=now; tappedCell=active; tapX=x; tapY=y; }
+                          }
+                          active=-1; holding=false; before=null; pinch=false; syncButtons(); invalidate();
+                          return true;
+                      }
+                      return true;
+                  }
+                  private void measure(MotionEvent e) {
+                      float dx=e.getX(1)-e.getX(0),dy=e.getY(1)-e.getY(0);
+                      distance=Math.max(1,(float)Math.hypot(dx,dy));
+                      angle=(float)Math.toDegrees(Math.atan2(dy,dx));
+                      focusX=(e.getX(0)+e.getX(1))/2; focusY=(e.getY(0)+e.getY(1))/2;
+                  }
+              }
+
+              private static BitmapFactory.Options options(int sample) {
+                  BitmapFactory.Options o=new BitmapFactory.Options();
+                  o.inSampleSize=sample;
+                  o.inPreferredConfig=Bitmap.Config.ARGB_8888;
+                  o.inPreferredColorSpace=ColorSpace.get(ColorSpace.Named.SRGB);
+                  return o;
+              }
+
+              private static int[] outputSize(Project p,int longer) {
+                  if(p.rw>=p.rh) return new int[]{longer,Math.max(1,(int)Math.round((double)longer*p.rh/p.rw))};
+                  return new int[]{Math.max(1,(int)Math.round((double)longer*p.rw/p.rh)),longer};
+              }
+
+              private static int maxLong(Project p,boolean png) {
+                  int low=1,high=MAX_SIDE;
+                  while(low<high) {
+                      int mid=(low+high+1)/2;
+                      int[] d=outputSize(p,mid);
+                      if((long)d[0]*d[1]<=(png?PNG_PIXELS:JPEG_PIXELS)) low=mid;
+                      else high=mid-1;
+                  }
+                  return low;
+              }
+
+              private static int suggestedLong(Project p) {
+                  int[] dimensions=outputSize(p,1600);
+                  RectF board=new RectF(0,0,dimensions[0],dimensions[1]);
+                  float maxScale=0;
+                  float[] v=new float[9];
+                  for(Cell cell:p.cells) {
+                      RectF r=box(p,cell,board);
+                      float border=Math.min(p.border*Math.min(board.width(),board.height()),Math.min(r.width(),r.height())*.26f);
+                      r.inset(border,border);
+                      placement(cell.photo,r).getValues(v);
+                      maxScale=Math.max(maxScale,(float)Math.hypot(v[0],v[3]));
+                  }
+                  return Math.max(1,(int)Math.floor(1600/Math.max(maxScale,.0001f)));
+              }
+
+              private void exportDialog() {
+                  if(project.cells.isEmpty() || exporting || importing) return;
+                  finishPanel(true);
+                  LinearLayout form=form();
+                  RadioGroup formats=new RadioGroup(this);
+                  formats.setOrientation(RadioGroup.HORIZONTAL);
+                  RadioButton png=new RadioButton(this); png.setId(View.generateViewId()); png.setText("Kayıpsız PNG");
+                  RadioButton jpg=new RadioButton(this); jpg.setId(View.generateViewId()); jpg.setText("JPEG");
+                  formats.addView(png);
+                  formats.addView(jpg);
+                  formats.check(png.getId());
+                  form.addView(formats);
+
+                  Spinner presets=new Spinner(this);
+                  presets.setContentDescription("Çözünürlük seçimi");
+                  String[] profiles={"Önerilen boyut","Paylaşım · uzun kenar 1600","Yüksek · uzun kenar 4000",
+                          "Maksimum detay","Baskı boyutu · 300 DPI","Özel piksel boyutu"};
+                  ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,profiles);
+                  adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  presets.setAdapter(adapter);
+                  form.addView(presets);
+                  EditText width=field(form,"Genişlik (px)",1600);
+                  EditText height=field(form,"Yükseklik (px)",1600);
+                  TextView description=text("",12,MUTED,false);
+                  form.addView(description);
+                  TextView jpegCaption=text("JPEG kalitesi 100%",13,INK,true);
+                  form.addView(jpegCaption);
+                  SeekBar quality=new SeekBar(this); quality.setMax(60); quality.setProgress(60);
+                  quality.setContentDescription("JPEG sıkıştırma kalitesi");
+                  form.addView(quality);
+                  quality.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onStartTrackingTouch(SeekBar b) {}
+                      public void onStopTrackingTouch(SeekBar b) {}
+                      public void onProgressChanged(SeekBar b,int progress,boolean user) { jpegCaption.setText("JPEG kalitesi "+(progress+40)+"%"); }
+                  });
+
+                  int suggested=suggestedLong(project);
+                  int[] printing=printingPixels();
+                  Runnable update=() -> {
+                      boolean lossless=formats.getCheckedRadioButtonId()==png.getId();
+                      jpegCaption.setVisibility(lossless?View.GONE:View.VISIBLE);
+                      quality.setVisibility(lossless?View.GONE:View.VISIBLE);
+                      int max=maxLong(project,lossless);
+                      int position=presets.getSelectedItemPosition();
+                      int[] d;
+                      switch(position) {
+                          case 1: d=outputSize(project,1600); break;
+                          case 2: d=outputSize(project,Math.min(4000,max)); break;
+                          case 3: d=outputSize(project,max); break;
+                          case 4: d=printing; break;
+                          case 5: d=null; break;
+                          default: d=outputSize(project,Math.min(suggested,max)); break;
+                      }
+                      if(d!=null) {
+                          width.setText(String.valueOf(d[0])); height.setText(String.valueOf(d[1]));
+                      }
+                      width.setEnabled(position==5); height.setEnabled(position==5);
+                      description.setText((lossless?"Kayıpsız piksel kaydı  ·  En fazla 64 MP":"Sıkıştırılmış kayıt  ·  En fazla 16 MP")
+                              + "\n" + (position==5 ? "Farklı bir oran girersen yerleşim yeni boyuta uyarlanır." : "Renk profili sRGB / SDR"));
+                  };
+                  presets.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+                      @Override public void onItemSelected(android.widget.AdapterView<?> parent,View child,int position,long id) { update.run(); }
+                      @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+                  });
+                  formats.setOnCheckedChangeListener((group,id) -> update.run());
+                  update.run();
+
+                  ScrollView scroll=new ScrollView(this);
+                  scroll.addView(form);
+                  AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Kolajı kaydet").setView(scroll)
+                          .setNegativeButton("Vazgeç",null).setPositiveButton("Galeriye kaydet",null).create();
+                  dialog.setOnShowListener(x -> dialog.getButton(-1).setOnClickListener(v -> {
+                      int w=integer(width),h=integer(height);
+                      boolean lossless=formats.getCheckedRadioButtonId()==png.getId();
+                      long pixels=(long)w*h;
+                      if(w<1 || h<1 || w>MAX_SIDE || h>MAX_SIDE || pixels>(lossless?PNG_PIXELS:JPEG_PIXELS)
+                              || w>20L*h || h>20L*w) {
+                          height.setEnabled(true);
+                          height.setError("En fazla "+(lossless?"64":"16")+" MP, 16000 px kenar ve 20:1 oran.");
+                          return;
+                      }
+                      boolean print=presets.getSelectedItemPosition()==4;
+                      dialog.dismiss();
+                      startExport(w,h,lossless,quality.getProgress()+40,print);
+                  }));
+                  dialog.show();
+              }
+
+              private int[] printingPixels() {
+                  for(int i=11;i<SIZES.length;i++) {
+                      int[] size=SIZES[i];
+                      if((long)project.rw*size[1]==(long)project.rh*size[0]) return size.clone();
+                      if((long)project.rw*size[0]==(long)project.rh*size[1]) return new int[]{size[1],size[0]};
+                  }
+                  return outputSize(project,2400);
+              }
+
+              private void startExport(int width,int height,boolean png,int quality,boolean print) {
+                  exporting=true;
+                  syncButtons();
+                  Project snapshot=project.copy();
+                  AtomicBoolean cancelled=new AtomicBoolean();
+                  ProgressBar progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+                  progress.setMax(height);
+                  LinearLayout box=form();
+                  box.addView(text(width+" × "+height+"  ·  "+(png?"PNG":"JPEG"),14,INK,true));
+                  box.addView(progress,new LinearLayout.LayoutParams(-1,dp(44)));
+                  AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Kolaj hazırlanıyor").setView(box)
+                          .setNegativeButton("İptal",null).setCancelable(false).create();
+                  dialog.setOnShowListener(x -> dialog.getButton(-2).setOnClickListener(v -> {
+                      cancelled.set(true); dialog.getButton(-2).setEnabled(false); dialog.setTitle("İptal ediliyor…");
+                  }));
+                  dialog.show();
+                  worker.execute(() -> {
+                      Uri item=null;
+                      boolean saved=false;
+                      String message=null;
+                      File temporary=null;
+                      try {
+                          if(cancelled.get()) throw new InterruptedIOException();
+                          String extension=png?".png":".jpg",mime=png?"image/png":"image/jpeg";
+                          String name="Kolaj_"+new java.text.SimpleDateFormat("yyyyMMdd_HHmmss_SSS",Locale.ROOT).format(new Date())+extension;
+                          ContentValues values=new ContentValues();
+                          values.put(MediaStore.Images.Media.DISPLAY_NAME,name);
+                          values.put(MediaStore.Images.Media.MIME_TYPE,mime);
+                          values.put(MediaStore.Images.Media.RELATIVE_PATH,"Pictures/Kolaj Studio");
+                          values.put(MediaStore.Images.Media.IS_PENDING,1);
+                          item=getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values);
+                          if(item==null) throw new IOException("Galeri dosyası oluşturulamadı.");
+                          try(OutputStream raw=getContentResolver().openOutputStream(item,"w")) {
+                              if(raw==null) throw new IOException("Galeri dosyası açılamadı.");
+                              if(!png && print) {
+                                  temporary=File.createTempFile("kolaj-print-",".jpg",getCacheDir());
+                                  try(OutputStream disk=new BufferedOutputStream(new FileOutputStream(temporary))) {
+                                      render(snapshot,width,height,false,quality,false,disk,cancelled,
+                                              value -> runOnUiThread(() -> progress.setProgress(value)));
+                                  }
+                                  ExifInterface exif=new ExifInterface(temporary.getPath());
+                                  exif.setAttribute(ExifInterface.TAG_X_RESOLUTION,"300/1");
+                                  exif.setAttribute(ExifInterface.TAG_Y_RESOLUTION,"300/1");
+                                  exif.setAttribute(ExifInterface.TAG_RESOLUTION_UNIT,"2");
+                                  exif.saveAttributes();
+                                  try(InputStream disk=new BufferedInputStream(new FileInputStream(temporary))) {
+                                      byte[] bytes=new byte[65536];
+                                      int count;
+                                      while((count=disk.read(bytes))!=-1) {
+                                          if(cancelled.get()) throw new InterruptedIOException();
+                                          raw.write(bytes,0,count);
+                                      }
+                                  }
+                              } else {
+                                  try(OutputStream out=new BufferedOutputStream(raw,65536)) {
+                                      render(snapshot,width,height,png,quality,print,out,cancelled,
+                                              value -> runOnUiThread(() -> progress.setProgress(value)));
+                                  }
+                              }
+                          }
+                          if(cancelled.get()) throw new InterruptedIOException();
+                          ContentValues done=new ContentValues();
+                          done.put(MediaStore.Images.Media.IS_PENDING,0);
+                          if(getContentResolver().update(item,done,null,null)!=1) throw new IOException("Dosya Galeri’ye eklenemedi.");
+                          saved=true;
+                      } catch(InterruptedIOException stopped) {
+                          message=cancelled.get()?"Kaydetme iptal edildi.":"Dosyaya yazma kesildi.";
+                      } catch(OutOfMemoryError memory) {
+                          message="Bu boyut için bellek yetersiz. Daha küçük bir boyut seç.";
+                      } catch(IOException | RuntimeException failure) {
+                          message="Kaydedilemedi. "+(failure.getMessage()==null?"Depolamayı ve kaynak fotoğrafları kontrol et.":failure.getMessage());
+                      } finally {
+                          if(temporary!=null) temporary.delete();
+                          if(!saved && item!=null) {
+                              try { getContentResolver().delete(item,null,null); } catch(RuntimeException ignored) { }
+                          }
+                      }
+                      final Uri result=saved?item:null;
+                      final String notice=message;
+                      runOnUiThread(() -> {
+                          if(isDestroyed()) return;
+                          exporting=false;
+                          dialog.dismiss();
+                          syncButtons();
+                          if(result==null) { toast(notice==null?"Kaydedilemedi.":notice); return; }
+                          new AlertDialog.Builder(this).setTitle("Galeriye kaydedildi")
+                                  .setMessage(width+" × "+height+" piksel · "+(png?"Kayıpsız PNG":"JPEG %"+quality)
+                                          +"\nPictures/Kolaj Studio")
+                                  .setNegativeButton("Bitti",null)
+                                  .setPositiveButton("Paylaş",(d,i) -> share(result,png?"image/png":"image/jpeg")).show();
+                      });
+                  });
+              }
+
+              private void share(Uri uri,String mime) {
+                  Intent i=new Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM,uri)
+                          .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                  i.setClipData(ClipData.newRawUri("Kolaj",uri));
+                  startActivity(Intent.createChooser(i,"Kolajı paylaş"));
+              }
+
+              private interface Progress { void update(int position); }
+
+              private static final class RenderCell {
+                  final Cell cell;
+                  final RectF outer,inner;
+                  final Matrix inverse = new Matrix();
+                  final int sample;
+                  final ToneKernel tone;
+                  RenderCell(Project snapshot,Cell cell,RectF board) {
+                      this.cell=cell;
+                      int[] settings=cell.photo.effective();
+                      tone=ToneKernel.neutral(settings)?null:new ToneKernel(settings);
+                      outer=box(snapshot,cell,board);
+                      inner=new RectF(outer);
+                      float b=Math.min(snapshot.border*Math.min(board.width(),board.height()),Math.min(outer.width(),outer.height())*.26f);
+                      inner.inset(b,b);
+                      Matrix matrix=placement(cell.photo,inner);
+                      matrix.invert(inverse);
+                      float[] values=new float[9];
+                      matrix.getValues(values);
+                      double scale=Math.hypot(values[0],values[3]);
+                      int unit=1;
+                      while(unit<128 && scale*unit*2<=.8) unit*=2;
+                      sample=unit;
+                  }
+
+                  void paint(Canvas canvas,Project p,RectF board,RectF tile,BitmapRegionDecoder decoder) throws IOException {
+                      if(p.border>0 && RectF.intersects(outer,tile)) framed(canvas,p,board,outer);
+                      RectF visible=new RectF(inner);
+                      if(!visible.intersect(tile)) return;
+                      inverse.mapRect(visible);
+                      Source s=cell.photo.source;
+                      int padding=2*sample;
+                      int x1=Math.max(0,(int)Math.floor((visible.left-padding)/sample)*sample);
+                      int y1=Math.max(0,(int)Math.floor((visible.top-padding)/sample)*sample);
+                      int x2=Math.min(s.width,(int)Math.ceil((visible.right+padding)/sample)*sample);
+                      int y2=Math.min(s.height,(int)Math.ceil((visible.bottom+padding)/sample)*sample);
+                      if(x1>=x2 || y1>=y2) return;
+                      Rect source=new Rect(x1,y1,x2,y2);
+                      Bitmap part=decoder.decodeRegion(source,options(sample));
+                      if(part==null) throw new IOException("Bir fotoğraf tam çözünürlükte açılamadı.");
+                      Bitmap output=part;
+                      try {
+                          if(tone!=null) output=tone.apply(part,x1,y1,source.width(),source.height(),s.width,s.height);
+                          drawPhoto(canvas,inner,corner(p,board,inner),cell.photo,output,source);
+                      } finally {
+                          if(output!=part) output.recycle();
+                          part.recycle();
+                      }
+                  }
+              }
+
+              private static void render(Project project,int width,int height,boolean png,int quality,boolean print,OutputStream out,
+                                         AtomicBoolean cancelled,Progress progress) throws IOException {
+                  RectF board=new RectF(0,0,width,height);
+                  ArrayList<RenderCell> prepared=new ArrayList<>();
+                  IdentityHashMap<Source,BitmapRegionDecoder> decoders=new IdentityHashMap<>();
+                  int step=Math.min(height,256);
+                  Bitmap target=Bitmap.createBitmap(width,png?step:height,Bitmap.Config.ARGB_8888);
+                  PngWriter writer=null;
+                  try {
+                      for(Cell cell:project.cells) {
+                          if(cancelled.get()) throw new InterruptedIOException();
+                          if(!decoders.containsKey(cell.photo.source)) {
+                              String path=cell.photo.source.file.getPath();
+                              BitmapRegionDecoder decoder=Build.VERSION.SDK_INT>=31 ? BitmapRegionDecoder.newInstance(path)
+                                      : BitmapRegionDecoder.newInstance(path,false);
+                              if(decoder==null) throw new IOException("Kaynak biçimi yüksek çözünürlükte açılamadı.");
+                              decoders.put(cell.photo.source,decoder);
+                          }
+                          prepared.add(new RenderCell(project,cell,board));
+                      }
+                      if(png) writer=new PngWriter(out,width,height,print);
+                      Canvas canvas=new Canvas(target);
+                      int[] argb=png?new int[width]:null;
+                      for(int y=0;y<height;y+=step) {
+                          if(cancelled.get()) throw new InterruptedIOException();
+                          int rows=Math.min(step,height-y);
+                          int band=canvas.save();
+                          if(png) canvas.translate(0,-y);
+                          canvas.clipRect(0,y,width,y+rows);
+                          background(canvas,project,board);
+                          for(int x=0;x<width;x+=1024) {
+                              if(cancelled.get()) throw new InterruptedIOException();
+                              RectF tile=new RectF(x,y,Math.min(width,x+1024),y+rows);
+                              int save=canvas.save();
+                              canvas.clipRect(tile);
+                              for(RenderCell cell:prepared) cell.paint(canvas,project,board,tile,decoders.get(cell.cell.photo.source));
+                              canvas.restoreToCount(save);
+                          }
+                          for(CanvasLayer layer:project.layers) layer.draw(canvas,board);
+                          canvas.restoreToCount(band);
+                          if(writer!=null) {
+                              for(int line=0;line<rows;line++) {
+                                  target.getPixels(argb,0,width,0,line,width,1);
+                                  writer.row(argb);
+                              }
+                          }
+                          progress.update(y+rows);
+                      }
+                      if(cancelled.get()) throw new InterruptedIOException();
+                      if(writer!=null) writer.finish();
+                      else if(!target.compress(Bitmap.CompressFormat.JPEG,quality,out)) throw new IOException("JPEG oluşturulamadı.");
+                  } finally {
+                      if(writer!=null) writer.release();
+                      target.recycle();
+                      for(BitmapRegionDecoder decoder:decoders.values()) decoder.recycle();
+                  }
+              }
+
+              static final class PngWriter {
+                  private final DataOutputStream out;
+                  private final Deflater deflater=new Deflater(4);
+                  private final byte[] row, compressed=new byte[65536];
+                  private final int width, height;
+                  private int written;
+                  PngWriter(OutputStream stream,int width,int height,boolean print) throws IOException {
+                      this.width=width; this.height=height;
+                      out=new DataOutputStream(stream);
+                      row=new byte[1+width*3];
+                      try {
+                          out.writeLong(0x89504e470d0a1a0aL);
+                          ByteArrayOutputStream header=new ByteArrayOutputStream(13);
+                          DataOutputStream data=new DataOutputStream(header);
+                          data.writeInt(width); data.writeInt(height);
+                          data.writeByte(8); data.writeByte(2); data.writeByte(0); data.writeByte(0); data.writeByte(0);
+                          chunk("IHDR",header.toByteArray(),13);
+                          chunk("sRGB",new byte[]{0},1);
+                          if(print) {
+                              ByteArrayOutputStream physical=new ByteArrayOutputStream(9);
+                              DataOutputStream density=new DataOutputStream(physical);
+                              density.writeInt(11811); density.writeInt(11811); density.writeByte(1);
+                              chunk("pHYs",physical.toByteArray(),9);
+                          }
+                      } catch(IOException failure) { deflater.end(); throw failure; }
+                  }
+                  void row(int[] argb) throws IOException {
+                      if(argb.length!=width || written>=height) throw new IOException("PNG satır ölçüsü geçersiz.");
+                      row[0]=1;
+                      int offset=1,prior=0;
+                      for(int pixel:argb) {
+                          row[offset++]=(byte)((pixel>>16)-(prior>>16));
+                          row[offset++]=(byte)((pixel>>8)-(prior>>8));
+                          row[offset++]=(byte)(pixel-prior);
+                          prior=pixel;
+                      }
+                      deflater.setInput(row);
+                      while(!deflater.needsInput()) {
+                          int n=deflater.deflate(compressed);
+                          if(n>0) chunk("IDAT",compressed,n);
+                      }
+                      written++;
+                  }
+                  void finish() throws IOException {
+                      if(written!=height) throw new IOException("PNG satırları eksik.");
+                      deflater.finish();
+                      while(!deflater.finished()) {
+                          int length=deflater.deflate(compressed);
+                          if(length>0) chunk("IDAT",compressed,length);
+                      }
+                      chunk("IEND",new byte[0],0);
+                      out.flush();
+                  }
+                  private void chunk(String type,byte[] bytes,int size) throws IOException {
+                      byte[] name=type.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                      CRC32 crc=new CRC32(); crc.update(name); crc.update(bytes,0,size);
+                      out.writeInt(size); out.write(name); out.write(bytes,0,size); out.writeInt((int)crc.getValue());
+                  }
+                  void release() { deflater.end(); }
+              }
+          }
+          JAVA
+
+          cat > "$stage/src/LayoutLibrary.java" <<'JAVA'
+          package app.kolaj.studio;
+
+          import android.graphics.RectF;
+
+          final class LayoutLibrary {
+              static final String[] NAMES={"Dengeli","Vurgu","Dikey şerit","Yatay şerit","Serbest",
+                      "Orta bant","Mozaik","Yan vurgu","Üst vurgu","Çift sütun"};
+              static final int[] GALLERY={0,5,6,7,8,1,9,2,3};
+              private LayoutLibrary() { }
+
+              static RectF[] boxes(int count,int style) {
+                  RectF[] out=new RectF[count];
+                  if(count==0) return out;
+                  if(count==1) { out[0]=new RectF(0,0,1,1); return out; }
+                  switch(style) {
+                      case 1:
+                          if(count>2) {
+                              out[0]=new RectF(0,0,.60f,1);
+                              grid(out,1,count-1,count>6?2:1,.60f,0,1,1);
+                              break;
+                          }
+                          grid(out,0,count,2,0,0,1,1);
+                          break;
+                      case 2: grid(out,0,count,1,0,0,1,1); break;
+                      case 3: grid(out,0,count,count,0,0,1,1); break;
+                      case 5:
+                          if(count<3) {
+                              grid(out,0,count,1,0,0,1,1);
+                              break;
+                          }
+                          int above=(count-1)/2, below=count-1-above;
+                          grid(out,0,above,above,0,0,1,.28f);
+                          out[above]=new RectF(0,.28f,1,.72f);
+                          grid(out,above+1,below,below,0,.72f,1,1);
+                          break;
+                      case 6: {
+                          int columns=Math.min(3,count);
+                          int start=0, remaining=count;
+                          for(int column=0;column<columns;column++) {
+                              int amount=(remaining+columns-column-1)/(columns-column);
+                              grid(out,start,amount,1,(float)column/columns,0,(float)(column+1)/columns,1);
+                              start+=amount; remaining-=amount;
+                          }
+                          break;
+                      }
+                      case 7:
+                          out[0]=new RectF(0,0,.68f,1);
+                          grid(out,1,count-1,count>7?2:1,.68f,0,1,1);
+                          break;
+                      case 8:
+                          out[0]=new RectF(0,0,1,.54f);
+                          grid(out,1,count-1,Math.min(count-1,3),0,.54f,1,1);
+                          break;
+                      case 9: grid(out,0,count,2,0,0,1,1); break;
+                      default: grid(out,0,count,(int)Math.ceil(Math.sqrt(count)),0,0,1,1); break;
+                  }
+                  return out;
+              }
+
+              private static void grid(RectF[] target,int start,int count,int columns,float left,float top,float right,float bottom) {
+                  int rows=(count+columns-1)/columns;
+                  for(int index=0;index<count;index++) {
+                      int row=index/columns, column=index%columns;
+                      int inRow=Math.min(columns,count-row*columns);
+                      target[start+index]=new RectF(left+(right-left)*column/inRow,top+(bottom-top)*row/rows,
+                              left+(right-left)*(column+1)/inRow,top+(bottom-top)*(row+1)/rows);
+                  }
+              }
+          }
+          JAVA
+
+          cat > "$stage/src/MediaLibrary.java" <<'JAVA'
+          package app.kolaj.studio;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.content.res.ColorStateList;
+          import android.database.Cursor;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.util.LruCache;
+          import android.util.Size;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+
+          final class MediaLibrary {
+              static final int PERMISSIONS=71, SYSTEM_PICKER=72, CAMERA=73;
+              private static final int BACKGROUND=0xfff8fafb, PAPER=0xffffffff, DARK=0xff172628,
+                      SOFT=0xff506569, CARD=0xffe9f1f0, TEAL=0xff056b63, MINT=0xffc8f4e7;
+              private static final String RECENT="Son fotoğraflar";
+              interface Host {
+                  void open(View view);
+                  void close();
+                  void apply(LinkedHashSet<Uri> photos,int layout);
+                  android.graphics.RectF[] template(int count,int layout);
+                  String templateName(int layout);
+                  int templates();
+              }
+
+              private final Activity activity;
+              private final Host host;
+              private final int maximum;
+              private final ExecutorService loader=Executors.newFixedThreadPool(2);
+              private final LruCache<Uri,Bitmap> cache=new LruCache<Uri,Bitmap>(15_000_000) {
+                  @Override protected int sizeOf(Uri uri,Bitmap bitmap) { return bitmap.getAllocationByteCount(); }
+              };
+              private final LinkedHashMap<Uri,Entry> selected=new LinkedHashMap<>();
+              private final Set<Uri> reading=new HashSet<>();
+              private final ArrayList<Entry> library=new ArrayList<>(), visible=new ArrayList<>();
+              private final LinkedHashMap<String,String> albums=new LinkedHashMap<>();
+              private LinearLayout strip, previews;
+              private TextView count, next, heading, gate, more, empty;
+              private GridView grid;
+              private GalleryAdapter adapter;
+              private String bucket;
+              private int template=-1;
+              private boolean closed, loading;
+              private Uri camera;
+              private final ArrayList<Preview> previewCards=new ArrayList<>();
+
+              private static final class Entry {
+                  final Uri uri;
+                  final String album, label;
+                  Entry(Uri uri,String album,String label) { this.uri=uri; this.album=album; this.label=label; }
+              }
+              MediaLibrary(Activity activity,Host host,int maximum) {
+                  this.activity=activity; this.host=host; this.maximum=maximum;
+              }
+
+              void show(Bundle state) {
+                  if(state!=null) {
+                      template=state.getInt("template",-1);
+                      bucket=state.getString("bucket");
+                      String target=state.getString("camera");
+                      camera=target==null?null:Uri.parse(target);
+                      ArrayList<String> picks=state.getStringArrayList("selected");
+                      if(picks!=null) for(String pick:picks) {
+                          Uri uri=Uri.parse(pick); selected.put(uri,new Entry(uri,"","Seçilen fotoğraf"));
+                      }
+                  }
+                  LinearLayout screen=col(); screen.setBackgroundColor(BACKGROUND);
+                  LinearLayout top=row(); top.setPadding(dp(12),dp(8),dp(12),dp(5));
+                  top.addView(button("‹",CARD,DARK,this::close),new LinearLayout.LayoutParams(dp(45),dp(44)));
+                  LinearLayout title=col(); title.setPadding(dp(12),0,0,0);
+                  title.addView(label("Fotoğraf seç",21,DARK,true));
+                  heading=label(RECENT+"  ▾",12,TEAL,true);
+                  heading.setOnClickListener(v -> changeAlbum());
+                  heading.setContentDescription("Albüm seç");
+                  heading.setMinHeight(dp(24));
+                  title.addView(heading);
+                  top.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+                  top.addView(button("Sistem seçici",CARD,DARK,this::systemPicker));
+                  screen.addView(top);
+
+                  previews=row(); previews.setPadding(dp(12),dp(5),dp(4),dp(7));
+                  screen.addView(horiz(previews),new LinearLayout.LayoutParams(-1,dp(112)));
+
+                  LinearLayout controls=row(); controls.setPadding(dp(13),dp(4),dp(11),dp(5));
+                  TextView photos=label("Fotoğraflar",14,DARK,true);
+                  controls.addView(photos,new LinearLayout.LayoutParams(0,-2,1));
+                  more=button("Albümler",CARD,TEAL,this::changeAlbum);
+                  controls.addView(more);
+                  screen.addView(controls);
+                  gate=button("Galeri erişimi ver",MINT,DARK,this::requestAccess);
+                  LinearLayout.LayoutParams gateLayout=new LinearLayout.LayoutParams(-1,dp(42));
+                  gateLayout.setMargins(dp(12),0,dp(12),dp(6));
+                  screen.addView(gate,gateLayout);
+
+                  FrameLayout listing=new FrameLayout(activity);
+                  grid=new GridView(activity); grid.setNumColumns(4); grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+                  grid.setVerticalSpacing(dp(3)); grid.setHorizontalSpacing(dp(3)); grid.setPadding(dp(3),0,dp(3),dp(4));
+                  grid.setClipToPadding(false); grid.setSelector(android.R.color.transparent);
+                  adapter=new GalleryAdapter(); grid.setAdapter(adapter);
+                  listing.addView(grid,new FrameLayout.LayoutParams(-1,-1));
+                  empty=label("",14,SOFT,false);
+                  empty.setGravity(Gravity.CENTER); empty.setPadding(dp(25),dp(8),dp(25),dp(8));
+                  FrameLayout.LayoutParams emptyLayout=new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER);
+                  listing.addView(empty,emptyLayout);
+                  screen.addView(listing,new LinearLayout.LayoutParams(-1,0,1));
+
+                  LinearLayout tray=col();
+                  tray.setPadding(dp(12),dp(8),dp(8),dp(7));
+                  tray.setBackground(background(PAPER,23,0xffd7e4e1));
+                  LinearLayout trayHead=row();
+                  TextView clear=button("Temizle",CARD,TEAL,() -> { selected.clear(); updateSelection(); });
+                  trayHead.addView(clear);
+                  count=label("",13,DARK,true); count.setPadding(dp(10),0,dp(5),0);
+                  trayHead.addView(count,new LinearLayout.LayoutParams(0,-2,1));
+                  next=button("Düzenle  ›",TEAL,PAPER,this::apply);
+                  trayHead.addView(next);
+                  tray.addView(trayHead);
+                  strip=row(); strip.setPadding(0,dp(5),0,0);
+                  tray.addView(horiz(strip),new LinearLayout.LayoutParams(-1,dp(60)));
+                  screen.addView(tray);
+                  host.open(screen);
+                  updateSelection();
+                  reload();
+              }
+
+              Bundle state() {
+                  Bundle data=new Bundle();
+                  data.putInt("template",template);
+                  data.putString("bucket",bucket);
+                  data.putString("camera",camera==null?null:camera.toString());
+                  ArrayList<String> picks=new ArrayList<>();
+                  for(Uri uri:selected.keySet()) picks.add(uri.toString());
+                  data.putStringArrayList("selected",picks);
+                  return data;
+              }
+              void close() { dispose(); host.close(); }
+              void dispose() { closed=true; loader.shutdownNow(); }
+              private boolean full() {
+                  return activity.checkSelfPermission(Build.VERSION.SDK_INT>=33?Manifest.permission.READ_MEDIA_IMAGES:
+                          Manifest.permission.READ_EXTERNAL_STORAGE)==PackageManager.PERMISSION_GRANTED;
+              }
+              private boolean partial() {
+                  return Build.VERSION.SDK_INT>=34 && activity.checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                          ==PackageManager.PERMISSION_GRANTED;
+              }
+              private void requestAccess() {
+                  if(Build.VERSION.SDK_INT>=34)
+                      activity.requestPermissions(new String[]{Manifest.permission.READ_MEDIA_IMAGES,Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED},PERMISSIONS);
+                  else activity.requestPermissions(new String[]{Build.VERSION.SDK_INT>=33?Manifest.permission.READ_MEDIA_IMAGES:
+                          Manifest.permission.READ_EXTERNAL_STORAGE},PERMISSIONS);
+              }
+
+              void reload() {
+                  if(closed) return;
+                  boolean available=full()||partial();
+                  gate.setVisibility(full()?View.GONE:View.VISIBLE);
+                  gate.setText(partial()?"İzin verilen fotoğrafları değiştir":"Galeri erişimi ver");
+                  more.setEnabled(available);
+                  if(!available) {
+                      library.clear(); albums.clear(); showAlbum(null);
+                      empty.setText("Albümde gezinmek için galeri izni ver. Sistem seçiciden tek tek fotoğraf da ekleyebilirsin.");
+                      empty.setVisibility(View.VISIBLE);
+                      return;
+                  }
+                  if(loading) return;
+                  loading=true;
+                  empty.setText("Fotoğraflar yükleniyor…");
+                  empty.setVisibility(visible.isEmpty()?View.VISIBLE:View.GONE);
+                  loader.execute(() -> {
+                      ArrayList<Entry> entries=new ArrayList<>();
+                      LinkedHashMap<String,String> folders=new LinkedHashMap<>();
+                      Uri collection=MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL);
+                      String[] projection={MediaStore.Images.Media._ID,MediaStore.Images.Media.BUCKET_ID,
+                              MediaStore.Images.Media.BUCKET_DISPLAY_NAME,MediaStore.Images.Media.DISPLAY_NAME,
+                              MediaStore.Images.Media.VOLUME_NAME};
+                      try(Cursor c=activity.getContentResolver().query(collection,projection,null,null,
+                              MediaStore.Images.Media.DATE_ADDED+" DESC, "+MediaStore.Images.Media._ID+" DESC")) {
+                          if(c!=null) while(c.moveToNext()) {
+                              if(Thread.currentThread().isInterrupted()) break;
+                              String album=c.getString(1), name=c.getString(2), volume=c.getString(4);
+                              if(album==null) album="";
+                              folders.putIfAbsent(album,name==null?"Diğer":name);
+                              Uri uri=ContentUris.withAppendedId(volume==null?collection:MediaStore.Images.Media.getContentUri(volume),c.getLong(0));
+                              entries.add(new Entry(uri,album,c.getString(3)));
+                          }
+                      } catch(RuntimeException revoked) { }
+                      activity.runOnUiThread(() -> {
+                          if(closed) return;
+                          loading=false;
+                          library.clear(); library.addAll(entries);
+                          albums.clear(); albums.putAll(folders);
+                          showAlbum(albums.containsKey(bucket)?bucket:null);
+                      });
+                  });
+              }
+
+              private void showAlbum(String id) {
+                  bucket=id;
+                  heading.setText((id==null?RECENT:albums.get(id))+"  ▾");
+                  visible.clear();
+                  for(Entry entry:library) if(id==null || id.equals(entry.album)) visible.add(entry);
+                  adapter.notifyDataSetChanged();
+                  grid.setSelection(0);
+                  empty.setText("Bu albümde fotoğraf yok.");
+                  empty.setVisibility(visible.isEmpty()?View.VISIBLE:View.GONE);
+              }
+              private void changeAlbum() {
+                  if(albums.isEmpty()) { if(!full()&&!partial()) requestAccess(); return; }
+                  ArrayList<String> names=new ArrayList<>(), keys=new ArrayList<>();
+                  keys.add(null); names.add(RECENT);
+                  for(Map.Entry<String,String> album:albums.entrySet()) {
+                      keys.add(album.getKey()); names.add(album.getValue());
+                  }
+                  new AlertDialog.Builder(activity).setTitle("Albüm seç").setSingleChoiceItems(names.toArray(new String[0]),
+                          keys.indexOf(bucket),(dialog,index) -> { showAlbum(keys.get(index)); dialog.dismiss(); })
+                          .setNegativeButton("Kapat",null).show();
+              }
+
+              private void systemPicker() {
+                  if(selected.size()>=maximum) { message("Seçim sınırına ulaştın."); return; }
+                  int available=maximum-selected.size();
+                  Intent photo=new Intent(Build.VERSION.SDK_INT>=33?MediaStore.ACTION_PICK_IMAGES:Intent.ACTION_OPEN_DOCUMENT)
+                          .setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,available>1);
+                  if(Build.VERSION.SDK_INT>=33 && available>1) photo.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX,available);
+                  if(Build.VERSION.SDK_INT<33) photo.addCategory(Intent.CATEGORY_OPENABLE);
+                  try { activity.startActivityForResult(photo,SYSTEM_PICKER); }
+                  catch(ActivityNotFoundException unavailable) {
+                      Intent fallback=new Intent(Intent.ACTION_GET_CONTENT).setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,available>1);
+                      try { activity.startActivityForResult(fallback,SYSTEM_PICKER); }
+                      catch(ActivityNotFoundException error) { message("Sistem seçici açılamadı."); }
+                  }
+              }
+
+              boolean result(int request,int result,Intent data) {
+                  if(request==CAMERA) {
+                      Uri photo=camera; camera=null;
+                      if(photo==null) return true;
+                      activity.revokeUriPermission(photo,Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                      if(result==Activity.RESULT_OK) {
+                          try {
+                              BitmapFactory.Options bounds=new BitmapFactory.Options(); bounds.inJustDecodeBounds=true;
+                              try(InputStream input=activity.getContentResolver().openInputStream(photo)) {
+                                  BitmapFactory.decodeStream(input,null,bounds);
+                              }
+                              if(bounds.outWidth<=0) throw new IOException("Fotoğraf çekilemedi.");
+                              add(new Entry(photo,"","Kamera fotoğrafı"));
+                          } catch(IOException | RuntimeException error) { deleteCapture(photo); message("Kamera fotoğrafı açılamadı."); }
+                      } else deleteCapture(photo);
+                      return true;
+                  }
+                  if(request!=SYSTEM_PICKER) return false;
+                  if(result==Activity.RESULT_OK && data!=null) {
+                      if(data.getData()!=null) add(new Entry(data.getData(),"","Seçilen fotoğraf"));
+                      ClipData clips=data.getClipData();
+                      if(clips!=null) for(int i=0;i<clips.getItemCount()&&selected.size()<maximum;i++) {
+                          Uri uri=clips.getItemAt(i).getUri();
+                          if(uri!=null) add(new Entry(uri,"","Seçilen fotoğraf"));
+                      }
+                  }
+                  return true;
+              }
+
+              private void takePicture() {
+                  if(selected.size()>=maximum) { message("Seçim sınırına ulaştın."); return; }
+                  if(camera!=null) return;
+                  try {
+                      camera=CaptureProvider.newCapture(activity);
+                      Intent cameraIntent=new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(MediaStore.EXTRA_OUTPUT,camera)
+                              .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      cameraIntent.setClipData(ClipData.newRawUri("Fotoğraf",camera));
+                      activity.startActivityForResult(cameraIntent,CAMERA);
+                  } catch(IOException | RuntimeException error) {
+                      if(camera!=null) deleteCapture(camera);
+                      camera=null;
+                      message("Kamera açılamadı.");
+                  }
+              }
+              private void deleteCapture(Uri photo) {
+                  try { activity.getContentResolver().delete(photo,null,null); }
+                  catch(RuntimeException ignored) { }
+              }
+
+              private void toggle(Entry entry) {
+                  if(selected.containsKey(entry.uri)) { selected.remove(entry.uri); updateSelection(); }
+                  else add(entry);
+              }
+              private void add(Entry entry) {
+                  if(selected.containsKey(entry.uri)) return;
+                  if(selected.size()>=maximum) { message("En fazla "+maximum+" fotoğraf daha ekleyebilirsin."); return; }
+                  selected.put(entry.uri,entry);
+                  load(entry.uri);
+                  updateSelection();
+              }
+              private void apply() {
+                  if(selected.isEmpty()) return;
+                  LinkedHashSet<Uri> result=new LinkedHashSet<>(selected.keySet());
+                  int style=template;
+                  close();
+                  host.apply(result,style);
+              }
+
+              private void updateSelection() {
+                  count.setText(selected.size()+" / "+maximum+" seçili");
+                  next.setEnabled(!selected.isEmpty()); next.setAlpha(selected.isEmpty()?.47f:1);
+                  adapter.notifyDataSetChanged();
+                  strip.removeAllViews();
+                  for(Entry entry:selected.values()) {
+                      MediaThumb thumb=new MediaThumb();
+                      thumb.bind(entry,false);
+                      thumb.tray=true;
+                      thumb.setContentDescription("Seçimden çıkar: "+entry.label+". Sıralamak için basılı tut.");
+                      thumb.setOnClickListener(v -> toggle(entry));
+                      thumb.setOnLongClickListener(v -> {
+                          ArrayList<Uri> order=new ArrayList<>(selected.keySet());
+                          int index=order.indexOf(entry.uri);
+                          if(order.size()<2) return true;
+                          new AlertDialog.Builder(activity).setTitle("Seçim sırası")
+                                  .setItems(new String[]{"Öne taşı","Bir önceye taşı","Bir sonraya taşı"},(dialog,action) -> {
+                                      order.remove(index);
+                                      int to=action==0?0:action==1?Math.max(0,index-1):Math.min(order.size(),index+1);
+                                      order.add(to,entry.uri);
+                                      LinkedHashMap<Uri,Entry> reordered=new LinkedHashMap<>();
+                                      for(Uri uri:order) reordered.put(uri,selected.get(uri));
+                                      selected.clear(); selected.putAll(reordered); updateSelection();
+                                  }).setNegativeButton("Vazgeç",null).show();
+                          return true;
+                      });
+                      LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(55),dp(53));
+                      lp.rightMargin=dp(6); strip.addView(thumb,lp);
+                  }
+                  if(strip.getChildCount()==0) strip.addView(label("Seçtiğin fotoğraflar burada görünür",12,SOFT,false));
+                  rebuildTemplates();
+              }
+
+              private void rebuildTemplates() {
+                  previews.removeAllViews(); previewCards.clear();
+                  for(int i=0;i<host.templates();i++) {
+                      final int style=i;
+                      Preview card=new Preview(i);
+                      card.setContentDescription(host.templateName(i)+" şablonu");
+                      card.setOnClickListener(v -> {
+                          template=style;
+                          if(!selected.isEmpty()) apply();
+                          else for(Preview preview:previewCards) preview.invalidate();
+                      });
+                      LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(dp(115),dp(98));
+                      params.rightMargin=dp(9);
+                      previews.addView(card,params); previewCards.add(card);
+                  }
+              }
+
+              private void load(Uri uri) {
+                  if(cache.get(uri)!=null||!reading.add(uri)||closed) return;
+                  loader.execute(() -> {
+                      Bitmap image=null;
+                      try { image=activity.getContentResolver().loadThumbnail(uri,new Size(192,192),null); }
+                      catch(IOException | RuntimeException ignored) {
+                          try {
+                              ImageDecoder.Source source=ImageDecoder.createSource(activity.getContentResolver(),uri);
+                              image=ImageDecoder.decodeBitmap(source,(decoder,info,header) -> {
+                                  int w=info.getSize().getWidth(),h=info.getSize().getHeight();
+                                  float scale=Math.min(1f,192f/Math.max(w,h));
+                                  decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                                  decoder.setTargetSize(Math.max(1,Math.round(w*scale)),Math.max(1,Math.round(h*scale)));
+                              });
+                          } catch(IOException | RuntimeException unavailable) { }
+                      }
+                      Bitmap done=image;
+                      activity.runOnUiThread(() -> {
+                          reading.remove(uri);
+                          if(closed || done==null) return;
+                          cache.put(uri,done);
+                          for(int i=0;i<grid.getChildCount();i++) grid.getChildAt(i).invalidate();
+                          for(int i=0;i<strip.getChildCount();i++) strip.getChildAt(i).invalidate();
+                          for(Preview preview:previewCards) preview.invalidate();
+                      });
+                  });
+              }
+
+              private final class GalleryAdapter extends BaseAdapter {
+                  @Override public int getCount() { return visible.size()+1; }
+                  @Override public Object getItem(int i) { return i==0?null:visible.get(i-1); }
+                  @Override public long getItemId(int i) { return i; }
+                  @Override public View getView(int index,View reusable,android.view.ViewGroup parent) {
+                      MediaThumb thumb=reusable instanceof MediaThumb?(MediaThumb)reusable:new MediaThumb();
+                      Entry entry=(Entry)getItem(index);
+                      thumb.bind(entry,index==0);
+                      thumb.setOnClickListener(v -> { if(entry==null) takePicture(); else toggle(entry); });
+                      return thumb;
+                  }
+              }
+
+              private final class MediaThumb extends View {
+                  final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+                  Entry entry;
+                  boolean cameraTile,tray;
+                  MediaThumb() { super(activity); setFocusable(true); }
+                  void bind(Entry entry,boolean cameraTile) {
+                      this.entry=entry; this.cameraTile=cameraTile; tray=false;
+                      setContentDescription(cameraTile?"Fotoğraf çek":entry.label+
+                              (selected.containsKey(entry.uri)?", seçili":""));
+                      if(entry!=null) load(entry.uri);
+                      invalidate();
+                  }
+                  @Override protected void onMeasure(int width,int height) {
+                      int w=MeasureSpec.getSize(width);
+                      int h=MeasureSpec.getMode(height)==MeasureSpec.EXACTLY?MeasureSpec.getSize(height):w;
+                      setMeasuredDimension(w,h);
+                  }
+                  @Override protected void onDraw(Canvas c) {
+                      float w=getWidth(),h=getHeight();
+                      RectF frame=new RectF(0,0,w,h);
+                      paint.setColor(CARD); c.drawRect(frame,paint);
+                      if(cameraTile) {
+                          paint.setColor(TEAL);
+                          float x=w/2,y=h/2;
+                          c.drawRoundRect(x-dp(17),y-dp(11),x+dp(17),y+dp(11),dp(4),dp(4),paint);
+                          c.drawRect(x-dp(7),y-dp(14),x+dp(6),y-dp(9),paint);
+                          paint.setColor(CARD); c.drawCircle(x,y,dp(6),paint);
+                          return;
+                      }
+                      Bitmap bitmap=entry==null?null:cache.get(entry.uri);
+                      if(bitmap!=null) cover(c,bitmap,frame,paint);
+                      int order=entry==null?0:position(entry.uri);
+                      if(order==0 && !tray) return;
+                      paint.setColor(TEAL); paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(dp(3));
+                      c.drawRect(dp(2),dp(2),w-dp(2),h-dp(2),paint);
+                      paint.setStyle(Paint.Style.FILL);
+                      paint.setColor(TEAL);
+                      if(tray) c.drawCircle(w-dp(11),dp(11),dp(10),paint); else c.drawCircle(w-dp(14),dp(14),dp(11),paint);
+                      paint.setColor(PAPER); paint.setTextSize(dp(12)); paint.setTextAlign(Paint.Align.CENTER);
+                      c.drawText(tray?"×":String.valueOf(order),w-dp(tray?11:14),dp(tray?15:18),paint);
+                  }
+              }
+
+              private int position(Uri uri) {
+                  int index=1;
+                  for(Uri current:selected.keySet()) { if(current.equals(uri)) return index; index++; }
+                  return 0;
+              }
+              private final class Preview extends View {
+                  final int style;
+                  final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+                  Preview(int style) { super(activity); this.style=style; }
+                  @Override protected void onDraw(Canvas canvas) {
+                      float w=getWidth(),h=getHeight();
+                      paint.setColor(style==template?MINT:PAPER);
+                      canvas.drawRoundRect(0,0,w,h,dp(13),dp(13),paint);
+                      RectF inner=new RectF(dp(11),dp(7),w-dp(11),h-dp(25));
+                      RectF[] areas=host.template(selected.isEmpty()?5:selected.size(),style);
+                      Iterator<Uri> photos=selected.keySet().iterator();
+                      int color=0;
+                      for(RectF r:areas) {
+                          RectF tile=new RectF(inner.left+r.left*inner.width(),inner.top+r.top*inner.height(),
+                                  inner.left+r.right*inner.width(),inner.top+r.bottom*inner.height());
+                          tile.inset(dp(1),dp(1));
+                          paint.setColor(color++%2==0?CARD:0xffc2dcd7);
+                          canvas.drawRoundRect(tile,dp(3),dp(3),paint);
+                          if(photos.hasNext()) {
+                              Bitmap bitmap=cache.get(photos.next());
+                              if(bitmap!=null) cover(canvas,bitmap,tile,paint);
+                          }
+                      }
+                      paint.setColor(DARK); paint.setTextAlign(Paint.Align.CENTER); paint.setTextSize(dp(11));
+                      canvas.drawText(host.templateName(style),w/2,h-dp(9),paint);
+                  }
+              }
+
+              private static void cover(Canvas canvas,Bitmap bitmap,RectF destination,Paint paint) {
+                  if(destination.width()<=0||destination.height()<=0) return;
+                  float scale=Math.max(destination.width()/bitmap.getWidth(),destination.height()/bitmap.getHeight());
+                  float x=bitmap.getWidth()*scale/2,y=bitmap.getHeight()*scale/2;
+                  int save=canvas.save();
+                  canvas.clipRect(destination);
+                  canvas.drawBitmap(bitmap,null,new RectF(destination.centerX()-x,destination.centerY()-y,
+                          destination.centerX()+x,destination.centerY()+y),paint);
+                  canvas.restoreToCount(save);
+              }
+              private void message(String message) { Toast.makeText(activity,message,Toast.LENGTH_SHORT).show(); }
+              private int dp(int value) { return Math.round(value*activity.getResources().getDisplayMetrics().density); }
+              private LinearLayout row() { LinearLayout row=new LinearLayout(activity); row.setGravity(Gravity.CENTER_VERTICAL); return row; }
+              private LinearLayout col() { LinearLayout row=row(); row.setOrientation(LinearLayout.VERTICAL); row.setGravity(Gravity.TOP); return row; }
+              private TextView label(String text,int size,int color,boolean bold) {
+                  TextView label=new TextView(activity); label.setText(text); label.setTextSize(size); label.setTextColor(color);
+                  if(bold) label.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+                  return label;
+              }
+              private TextView button(String text,int fill,int color,Runnable action) {
+                  TextView button=label(text,13,color,true); button.setGravity(Gravity.CENTER);
+                  button.setMinHeight(dp(37)); button.setPadding(dp(11),dp(3),dp(11),dp(3));
+                  button.setBackground(new android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x338ec7bc),background(fill,12,0),null));
+                  button.setOnClickListener(v -> action.run());
+                  return button;
+              }
+              private GradientDrawable background(int color,int radius,int stroke) {
+                  GradientDrawable shape=new GradientDrawable(); shape.setColor(color); shape.setCornerRadius(dp(radius));
+                  if(stroke!=0) shape.setStroke(dp(1),stroke);
+                  return shape;
+              }
+              private HorizontalScrollView horiz(LinearLayout items) {
+                  HorizontalScrollView scroller=new HorizontalScrollView(activity);
+                  scroller.setHorizontalScrollBarEnabled(false);
+                  scroller.addView(items,new HorizontalScrollView.LayoutParams(-2,-2));
+                  return scroller;
+              }
+          }
+          JAVA
+
+          cat > "$stage/src/ToneKernel.java" <<'JAVA'
+          package app.kolaj.studio;
+
+          import android.graphics.Bitmap;
+
+          final class ToneKernel {
+              static final String[] LABELS = {"Pozlama","Parlaklık","Kontrast","Açık tonlar","Gölgeler",
+                      "Beyazlar","Siyahlar","Sıcaklık","Renk tonu","Doygunluk","Canlılık","Solma","Keskinlik","Vinyet"};
+              static final String[] LOOKS = {"Orijinal","Gün ışığı","Bakır","Sis","Gece","Gümüş","Analog"};
+              static final int EXPOSURE=0, BRIGHTNESS=1, CONTRAST=2, HIGHLIGHTS=3, SHADOWS=4, WHITES=5,
+                      BLACKS=6, WARMTH=7, TINT=8, SATURATION=9, VIBRANCE=10, FADE=11, SHARP=12, VIGNETTE=13;
+              private static final int[][] LOOK_VALUES = {
+                      {},
+                      {0,7,7,-9,10,3,1,19,3,6,16,0,0,0},
+                      {0,1,14,-15,8,-5,-8,28,8,8,13,4,0,14},
+                      {0,6,-18,-20,15,-9,12,-9,6,-12,8,18,0,0},
+                      {-8,-2,24,-18,-7,4,-17,-20,7,-5,4,2,0,25},
+                      {0,1,15,-7,17,9,-8,0,0,-100,0,0,0,14},
+                      {0,2,-5,-20,8,-10,19,11,3,-14,12,26,0,9}
+              };
+
+              static boolean signed(int index) { return index < FADE; }
+              static int clamp(int value, int low, int high) { return Math.max(low, Math.min(value, high)); }
+
+              static int[] effective(int[] values, int look, int intensity) {
+                  int[] out = values.clone();
+                  int[] preset = LOOK_VALUES[clamp(look,0,LOOK_VALUES.length-1)];
+                  for (int i=0;i<preset.length;i++)
+                      out[i]=clamp(out[i]+Math.round(preset[i]*intensity/100f),signed(i)?-100:0,100);
+                  return out;
+              }
+
+              static boolean neutral(int[] values) {
+                  for(int value:values) if(value!=0) return false;
+                  return true;
+              }
+
+              private final int[] luminance = new int[256];
+              private final int[] saturation = new int[256];
+              private final int red, green, blue, sharp, vignette;
+              ToneKernel(int[] values) {
+                  double exposure = Math.pow(2,values[EXPOSURE]/110.0);
+                  double contrast = 1+values[CONTRAST]/130.0;
+                  for (int i=0;i<256;i++) {
+                      double x=i/255.0;
+                      double p=(x*exposure-.5)*contrast+.5;
+                      p+=values[BRIGHTNESS]*.0023*Math.sin(Math.PI*x);
+                      p+=values[SHADOWS]*.0016*window(x,.23,.33);
+                      p+=values[HIGHLIGHTS]*.0016*window(x,.77,.33);
+                      p+=values[BLACKS]*.0015*window(x,0,.29);
+                      p+=values[WHITES]*.0015*window(x,1,.29);
+                      p=p*(1-values[FADE]*.0014)+values[FADE]*.0011;
+                      luminance[i]=(int)Math.round(p*255)-i;
+                      saturation[i]=(int)Math.round(Math.max(0,1+values[SATURATION]/100.0
+                              +values[VIBRANCE]/105.0*(1-i/255.0))*256);
+                  }
+                  red=Math.round(values[WARMTH]*.42f+values[TINT]*.18f);
+                  green=Math.round(-values[TINT]*.31f);
+                  blue=Math.round(-values[WARMTH]*.42f+values[TINT]*.19f);
+                  sharp=values[SHARP];
+                  vignette=values[VIGNETTE];
+              }
+
+              private static double window(double x,double center,double range) {
+                  double p=Math.max(0,1-Math.abs(x-center)/range);
+                  return p*p*(3-2*p);
+              }
+
+              // Positions are in source pixel coordinates, including the original region offsets.
+              Bitmap apply(Bitmap input,int left,int top,int regionWidth,int regionHeight,int fullWidth,int fullHeight) {
+                  int width=input.getWidth(), height=input.getHeight();
+                  Bitmap output=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
+                  int[] previous=new int[width], line=new int[width], next=new int[width], result=new int[width];
+                  input.getPixels(line,0,width,0,0,width,1);
+                  System.arraycopy(line,0,previous,0,width);
+                  if(height>1) input.getPixels(next,0,width,0,1,width,1);
+                  else System.arraycopy(line,0,next,0,width);
+                  float[] distanceX = new float[width];
+                  float dx=regionWidth/(float)width, dy=regionHeight/(float)height;
+                  if(vignette>0) for(int x=0;x<width;x++) {
+                      float centered=2*(left+(x+.5f)*dx)/fullWidth-1;
+                      distanceX[x]=centered*centered;
+                  }
+                  try {
+                      for(int y=0;y<height;y++) {
+                          float centered=2*(top+(y+.5f)*dy)/fullHeight-1;
+                          float distanceY=centered*centered;
+                          for(int x=0;x<width;x++) {
+                              int pixel=line[x];
+                              int r=(pixel>>16)&255,g=(pixel>>8)&255,b=pixel&255;
+                              int luma=luma(pixel), detail=0;
+                              if(sharp!=0) {
+                                  int adjacent=luma(previous[x])+luma(next[x])+luma(line[Math.max(0,x-1)])
+                                          +luma(line[Math.min(width-1,x+1)]);
+                                  detail=((4*luma-adjacent)*sharp)/470;
+                              }
+                              int chroma=Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b));
+                              int strength=saturation[chroma];
+                              int tone=luma+luminance[luma]+detail;
+                              int colorFade=0;
+                              if(vignette>0) {
+                                  float edge=Math.max(0,(distanceX[x]+distanceY-.24f)/1.76f);
+                                  colorFade=Math.round(edge*edge*vignette*1.75f);
+                              }
+                              r=clamp(tone+(((r-luma)*strength)>>8)+red-colorFade,0,255);
+                              g=clamp(tone+(((g-luma)*strength)>>8)+green-colorFade,0,255);
+                              b=clamp(tone+(((b-luma)*strength)>>8)+blue-colorFade,0,255);
+                              result[x]=(pixel&0xff000000)|(r<<16)|(g<<8)|b;
+                          }
+                          output.setPixels(result,0,width,0,y,width,1);
+                          int[] rotate=previous;
+                          previous=line; line=next; next=rotate;
+                          if(y+2<height) input.getPixels(next,0,width,0,y+2,width,1);
+                          else System.arraycopy(line,0,next,0,width);
+                      }
+                      return output;
+                  } catch(RuntimeException | Error failure) {
+                      output.recycle();
+                      throw failure;
+                  }
+              }
+
+              private static int luma(int color) {
+                  return (54*((color>>16)&255)+183*((color>>8)&255)+19*(color&255))>>8;
+              }
+          }
+          JAVA
+
+          cat > "$stage/src/CanvasLayer.java" <<'JAVA'
+          package app.kolaj.studio;
+
+          import android.graphics.*;
+          import org.json.*;
+          import java.util.ArrayList;
+
+          final class CanvasLayer {
+              String text;
+              int color=0xffffffff;
+              float x=.50f,y=.50f,size=.075f;
+              ArrayList<PointF> points;
+
+              CanvasLayer copy() {
+                  CanvasLayer layer=new CanvasLayer();
+                  layer.text=text; layer.color=color; layer.x=x; layer.y=y; layer.size=size;
+                  if(points!=null) {
+                      layer.points=new ArrayList<>(points.size());
+                      for(PointF point:points) layer.points.add(new PointF(point.x,point.y));
+                  }
+                  return layer;
+              }
+
+              JSONObject json() throws JSONException {
+                  JSONObject data=new JSONObject().put("color",color).put("x",x).put("y",y).put("size",size);
+                  if(points==null) return data.put("text",text);
+                  JSONArray path=new JSONArray();
+                  for(PointF point:points) { path.put(point.x); path.put(point.y); }
+                  return data.put("points",path);
+              }
+
+              static CanvasLayer from(JSONObject data) throws JSONException {
+                  CanvasLayer layer=new CanvasLayer();
+                  layer.color=data.getInt("color"); layer.x=(float)data.getDouble("x");
+                  layer.y=(float)data.getDouble("y"); layer.size=(float)data.getDouble("size");
+                  if(data.has("text")) layer.text=data.getString("text");
+                  else {
+                      JSONArray path=data.getJSONArray("points"); layer.points=new ArrayList<>();
+                      for(int i=0;i+1<path.length() && i<4000;i+=2)
+                          layer.points.add(new PointF((float)path.getDouble(i),(float)path.getDouble(i+1)));
+                  }
+                  return layer;
+              }
+
+              RectF bounds(RectF board) {
+                  float unit=Math.min(board.width(),board.height());
+                  RectF result;
+                  if(points==null) {
+                      Paint paint=textPaint(unit);
+                      float w=paint.measureText(text)/2;
+                      result=new RectF(board.left+x*board.width()-w,board.top+y*board.height()+paint.ascent(),
+                              board.left+x*board.width()+w,board.top+y*board.height()+paint.descent());
+                      result.inset(-.022f*unit,-.022f*unit);
+                  } else {
+                      result=new RectF(Float.MAX_VALUE,Float.MAX_VALUE,-Float.MAX_VALUE,-Float.MAX_VALUE);
+                      for(PointF point:points) {
+                          float px=board.left+(x+point.x)*board.width(),py=board.top+(y+point.y)*board.height();
+                          result.left=Math.min(result.left,px); result.right=Math.max(result.right,px);
+                          result.top=Math.min(result.top,py); result.bottom=Math.max(result.bottom,py);
+                      }
+                      result.inset(-.024f*unit,-.024f*unit);
+                  }
+                  return result;
+              }
+
+              private Paint textPaint(float unit) {
+                  Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
+                  paint.setTypeface(Typeface.create("sans-serif-medium",Typeface.BOLD));
+                  paint.setTextSize(unit*size);
+                  paint.setTextAlign(Paint.Align.CENTER);
+                  return paint;
+              }
+
+              void draw(Canvas canvas,RectF board) {
+                  float unit=Math.min(board.width(),board.height());
+                  if(points==null) {
+                      if(text==null||text.isEmpty()) return;
+                      Paint paint=textPaint(unit);
+                      float tx=board.left+x*board.width(),ty=board.top+y*board.height();
+                      paint.setColor(0x950b1617);
+                      paint.setStrokeJoin(Paint.Join.ROUND);
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeWidth(Math.max(1,unit*size*.085f));
+                      canvas.drawText(text,tx,ty,paint);
+                      paint.setStyle(Paint.Style.FILL); paint.setColor(color);
+                      canvas.drawText(text,tx,ty,paint);
+                      return;
+                  }
+                  if(points.isEmpty()) return;
+                  Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+                  paint.setColor(color);
+                  paint.setStrokeCap(Paint.Cap.ROUND); paint.setStrokeJoin(Paint.Join.ROUND);
+                  float width=Math.max(1,unit*size);
+                  paint.setStrokeWidth(width);
+                  PointF first=points.get(0);
+                  float firstX=board.left+(x+first.x)*board.width(), firstY=board.top+(y+first.y)*board.height();
+                  if(points.size()==1) { canvas.drawCircle(firstX,firstY,width/2,paint); return; }
+                  Path path=new Path(); path.moveTo(firstX,firstY);
+                  for(int i=1;i<points.size();i++) {
+                      PointF point=points.get(i);
+                      path.lineTo(board.left+(x+point.x)*board.width(),board.top+(y+point.y)*board.height());
+                  }
+                  paint.setStyle(Paint.Style.STROKE); canvas.drawPath(path,paint);
+              }
+          }
+          JAVA
+
+          cat > "$stage/src/CaptureProvider.java" <<'JAVA'
+          package app.kolaj.studio;
+
+          import android.content.*;
+          import android.database.Cursor;
+          import android.database.MatrixCursor;
+          import android.net.Uri;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.OpenableColumns;
+          import java.io.*;
+          import java.util.UUID;
+
+          public final class CaptureProvider extends ContentProvider {
+              static Uri newCapture(Context context) throws IOException {
+                  File directory=directory(context);
+                  File[] captures=directory.listFiles();
+                  long cutoff=System.currentTimeMillis()-24*60*60*1000;
+                  if(captures!=null) for(File file:captures)
+                      if(file.lastModified()<cutoff) file.delete();
+                  String token=UUID.randomUUID()+".jpg";
+                  if(!new File(directory,token).createNewFile()) throw new IOException("Kamera dosyası hazırlanamadı.");
+                  return Uri.parse("content://"+context.getPackageName()+".capture/"+token);
+              }
+
+              private static File directory(Context context) {
+                  File cache=new File(context.getCacheDir(),"camera");
+                  cache.mkdirs();
+                  return cache;
+              }
+
+              private File file(Uri uri) throws FileNotFoundException {
+                  if(uri.getPathSegments().size()!=1 || !uri.getLastPathSegment().matches("[a-f0-9-]{36}[.]jpg"))
+                      throw new FileNotFoundException();
+                  File photo=new File(directory(getContext()),uri.getLastPathSegment());
+                  if(!photo.isFile()) throw new FileNotFoundException();
+                  return photo;
+              }
+
+              @Override public boolean onCreate() { return true; }
+              @Override public String getType(Uri uri) { return "image/jpeg"; }
+              @Override public ParcelFileDescriptor openFile(Uri uri,String mode) throws FileNotFoundException {
+                  return ParcelFileDescriptor.open(file(uri),ParcelFileDescriptor.parseMode(mode));
+              }
+
+              @Override public Cursor query(Uri uri,String[] projection,String filter,String[] args,String order) {
+                  try {
+                      File photo=file(uri);
+                      String[] keys=projection==null?new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE}:projection;
+                      Object[] values=new Object[keys.length];
+                      for(int i=0;i<keys.length;i++) {
+                          if(OpenableColumns.DISPLAY_NAME.equals(keys[i])) values[i]=photo.getName();
+                          else if(OpenableColumns.SIZE.equals(keys[i])) values[i]=photo.length();
+                      }
+                      MatrixCursor response=new MatrixCursor(keys,1); response.addRow(values);
+                      return response;
+                  } catch(FileNotFoundException vanished) { return null; }
+              }
+
+              @Override public Uri insert(Uri uri,ContentValues values) { throw new UnsupportedOperationException(); }
+              @Override public int update(Uri uri,ContentValues values,String filter,String[] args) { throw new UnsupportedOperationException(); }
+              @Override public int delete(Uri uri,String filter,String[] args) {
+                  try { return file(uri).delete()?1:0; }
+                  catch(FileNotFoundException vanished) { return 0; }
+              }
+          }
+          JAVA
+
+
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK not found}}"
+          tools="$sdk/build-tools/35.0.0"
+          framework="$sdk/platforms/android-35/android.jar"
+          "$tools/aapt2" compile --dir "$stage/res" -o "$stage/resources.zip"
+          "$tools/aapt2" link -I "$framework" --manifest "$stage/AndroidManifest.xml" \
+            -o "$stage/unsigned.apk" "$stage/resources.zip"
+          javac --release 8 -encoding UTF-8 -cp "$framework" -d "$stage/classes" "$stage/src/"*.java
+          jar cf "$stage/compiled.jar" -C "$stage/classes" .
+          "$tools/d8" --release --min-api 29 --lib "$framework" --output "$stage/dex" "$stage/compiled.jar"
+          (cd "$stage/dex" && zip -q -X "$stage/unsigned.apk" classes*.dex)
+          "$tools/zipalign" -P 16 -f 4 "$stage/unsigned.apk" "$stage/aligned.apk"
+
+          export KOLAJ_KEYSTORE_PASSWORD KOLAJ_KEY_PASSWORD
+          if [[ -n "${KOLAJ_KEYSTORE_B64:-}" ]]; then
+            : "${KOLAJ_KEYSTORE_PASSWORD:?Missing KOLAJ_KEYSTORE_PASSWORD}"
+            : "${KOLAJ_KEY_ALIAS:?Missing KOLAJ_KEY_ALIAS}"
+            : "${KOLAJ_KEY_PASSWORD:?Missing KOLAJ_KEY_PASSWORD}"
+            printf '%s' "$KOLAJ_KEYSTORE_B64" | base64 --decode > "$stage/keystore.jks"
+            output="kolaj-studio.apk"
+          else
+            if [[ -n "${KOLAJ_KEYSTORE_PASSWORD:-}${KOLAJ_KEY_ALIAS:-}${KOLAJ_KEY_PASSWORD:-}" ]]; then
+              echo 'Set all four signing secrets together.' >&2
+              exit 1
+            fi
+            KOLAJ_KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
+            KOLAJ_KEY_PASSWORD="$KOLAJ_KEYSTORE_PASSWORD"
+            KOLAJ_KEY_ALIAS=kolajpreview
+            keytool -genkeypair -noprompt -storetype JKS -keystore "$stage/keystore.jks" \
+              -alias "$KOLAJ_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass:env KOLAJ_KEYSTORE_PASSWORD -keypass:env KOLAJ_KEY_PASSWORD -dname "CN=Kolaj Studio Preview"
+            output="kolaj-studio-deneme.apk"
+          fi
+          "$tools/apksigner" sign --ks "$stage/keystore.jks" --ks-key-alias "$KOLAJ_KEY_ALIAS" \
+            --ks-pass env:KOLAJ_KEYSTORE_PASSWORD --key-pass env:KOLAJ_KEY_PASSWORD \
+            --out "$out/$output" "$stage/aligned.apk"
+          "$tools/apksigner" verify --verbose "$out/$output"
+          "$tools/zipalign" -c -P 16 4 "$out/$output"
+          (cd "$out" && sha256sum "$output" > "$output.sha256")
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            if [[ "$output" == *-deneme.apk ]]; then
+              echo 'Deneme APK’sı her derlemede yeni bir anahtarla imzalanır. Yerinde güncelleme için dört KOLAJ imzalama sırrını tanımlayın.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "`$output` derlendi, imzası doğrulandı." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kolaj-studio-android
+          path: dist/
+          if-no-files-found: error
